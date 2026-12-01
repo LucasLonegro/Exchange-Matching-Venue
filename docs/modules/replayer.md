@@ -46,7 +46,8 @@ java -cp <classpath> io.lmb.replayer.VerifyMain <memberDir> [--to <logPosition>]
 `data/cluster-node/shard-0-member-1` or a ClusterBackup directory. The shard id comes from `--shard`, else
 the directory name, else the first event. The log is replayed from 0 unless:
 
-* the log was purged, in which case replay starts from the earliest service snapshot after the purge point; or
+* the log was purged, in which case replay starts from the earliest service snapshot after the purge point
+  (tested on a member purged by `lmb.cluster.log.retainDays`: `PurgedLogVerifyTest`); or
 * `--from-snapshot` is given, in which case replay starts from the latest service snapshot at or before `--to`.
 
 The output reports entries, events compared or unverified, the last verified eventSeq and log position, the
@@ -130,7 +131,7 @@ Replaying a log alone reproduces the recorded stream byte for byte (tested).
 
 ## Tests
 
-Run `./mvnw -q -pl replayer test`. Tests use ports 38000-38299 and write under `replayer/target/replayer-tests`.
+Run `./mvnw -q -pl replayer test`. Tests use ports 28000-28299 (below the kernel ephemeral range) and write under `replayer/target/replayer-tests`.
 
 * `OfflineVerifierTest`: records one 2-member shard with orders, a timer and a snapshot. It checks that:
   * a clean log verifies on both members with equal chain hashes;

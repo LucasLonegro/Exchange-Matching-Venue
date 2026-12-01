@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DropCopySinkTest
 {
-    private static final AtomicInteger PORTS = new AtomicInteger(37000 + (int)(ProcessHandle.current().pid() % 16) * 3); // 37000-37049
+    private static final AtomicInteger PORTS = new AtomicInteger(27000 + (int)(ProcessHandle.current().pid() % 16) * 3); // 27000-27049: below the ephemeral range (32768+)
     private static final EnumSet<ExecType> DEFAULT_TYPES =
         EnumSet.of(ExecType.PARTIAL_FILL, ExecType.FILL, ExecType.CANCELED, ExecType.EXPIRED);
     private static final int ALL = DropCopyEngine.ALL_FIRMS;
@@ -45,6 +45,7 @@ class DropCopySinkTest
     private final List<AutoCloseable> closeables = new ArrayList<>();
     private DropCopyEngine engine;
     private SinkRunner runner;
+    private DropCopySink sink;
 
     @AfterEach
     void tearDown() throws Exception
@@ -90,8 +91,8 @@ class DropCopySinkTest
 
     private SinkRunner startRunner()
     {
-        final DropCopySink sink = new DropCopySink(engine, venue, id -> "SYM" + (id - 1),
-            "PARTIAL_FILL,FILL,CANCELED,EXPIRED", 50, metrics);
+        sink = new DropCopySink(engine, venue, id -> "SYM" + (id - 1),
+            "PARTIAL_FILL,FILL,CANCELED,EXPIRED", 50, 30, metrics);
         runner = new SinkRunner(sink, venue, 64, 50).start();
         TestVenue.await(runner::isUp, 40_000, "drop copy sink to open");
         return runner;
@@ -223,6 +224,121 @@ class DropCopySinkTest
 
         trade(); // live after the restart
         assertReports(c, "C100", expected(100));
+    }
+
+    /** The expected reports after each shard's latest day start. */
+    private Set<String> afterDayStart(final int firmId)
+    {
+        final Set<String> out = new HashSet<>();
+        for (final String k : expected(firmId))
+        {
+            final int colon = k.indexOf(':');
+            if (Long.parseLong(k.substring(colon + 1)) > venue.dayStart(Integer.parseInt(k.substring(0, colon))))
+            {
+                out.add(k);
+            }
+        }
+        return out;
+    }
+
+    private void rollBoth(final int tradingDate)
+    {
+        venue.roll(0, tradingDate);
+        venue.roll(1, tradingDate);
+        venue.open(0, 1);
+        venue.open(1, 2);
+    }
+
+    /** One cancel per shard for firm 100. */
+    private void preOpenCancels()
+    {
+        for (int s = 0; s < 2; s++)
+        {
+            venue.cancel(s, 100, venue.order(s, 100, Side.BUY, 9_000, 3));
+        }
+    }
+
+    @Test
+    void newClientStartsAtTheDayStart()
+    {
+        trade(); // yesterday: not offered to a new client
+        rollBoth(20260302);
+        preOpenCancels();
+        startEngine();
+        startRunner();
+        final FixTestClient c = client("daystart");
+        assertNotNull(c.logon(port, "C100", "100", "k100"));
+        final Set<String> today = afterDayStart(100);
+        assertEquals(2, today.size());
+        assertTrue(expected(100).size() > today.size());
+        assertReports(c, "C100", today);
+        assertTrue(c.reports("C100").stream().noneMatch(m -> "Y".equals(m.get(97))));
+
+        preOpenCancels(); // live
+        assertReports(c, "C100", afterDayStart(100));
+        assertEquals(0, metrics.dropCopyCursorClamped.get());
+    }
+
+    @Test
+    void storedCursorBeforeTheRetainedEventsIsClampedToTheEarliest()
+    {
+        trade();
+        startEngine();
+        startRunner();
+        final FixTestClient c = client("clamp");
+        assertNotNull(c.logon(port, "C100", "100", "k100"));
+        final Set<String> before = expected(100);
+        assertReports(c, "C100", before);
+
+        runner.close(); // clean stop: cursors stored
+        runner = null;
+        trade(); // lost: purged before the client comes back
+        rollBoth(20260302);
+        preOpenCancels();
+        venue.purgeBefore(0, venue.dayStart(0) + 1);
+        venue.purgeBefore(1, venue.dayStart(1) + 1);
+        startRunner();
+        assertNotNull(c.logon(port, "C100", "100", "k100"));
+        final Set<String> got = new HashSet<>(before);
+        assertEquals(2, afterDayStart(100).size());
+        got.addAll(afterDayStart(100));
+        assertReports(c, "C100", got);
+        assertEquals(2, metrics.dropCopyCursorClamped.get(), "one clamp per shard");
+        assertTrue(c.reports("C100").stream().skip(before.size()).allMatch(m -> "Y".equals(m.get(97))),
+            "replays after a clamp carry PossResend=Y");
+
+        preOpenCancels(); // live: first delivery again
+        got.addAll(afterDayStart(100));
+        assertReports(c, "C100", got);
+        final List<Map<Integer, String>> all = c.reports("C100");
+        assertFalse("Y".equals(all.get(all.size() - 1).get(97)), "live reports are not PossResend");
+    }
+
+    @Test
+    void clientsOfflineLongerThanTheRetentionArePruned() throws Exception
+    {
+        startEngine();
+        startRunner();
+        final FixTestClient c = client("prune");
+        assertNotNull(c.logon(port, "OLD", "100", "k100"));
+        assertNotNull(c.logon(port, "NEW", "200", "k200"));
+        trade();
+        assertReports(c, "OLD", expected(100));
+        runner.close();
+        runner = null;
+
+        final Path ckpt = engine.baseDir().resolve("dropcopy.ckpt");
+        final Map<String, String> m = io.lmb.posttrade.CursorFile.read(ckpt);
+        assertTrue(m.containsKey("seen.OLD"));
+        m.put("seen.OLD", Long.toString(System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(31)));
+        io.lmb.posttrade.CursorFile.write(ckpt, m);
+
+        startRunner();
+        assertNull(sink.cursors("OLD"), "offline for 31 days: pruned");
+        assertNotNull(sink.cursors("NEW"));
+        final Map<String, String> after = io.lmb.posttrade.CursorFile.read(ckpt);
+        assertFalse(after.keySet().stream().anyMatch(k -> k.contains("OLD")), after.toString());
+        assertTrue(after.containsKey("seen.NEW"));
     }
 
     @Test

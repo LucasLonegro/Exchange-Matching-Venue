@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# JVM-free stand-ins for what scripts/lmb-upgrade drives, used by scripts/testing/test-lmb-upgrade:
+#   stub-upgrade-env systemctl restart lmb@<instance>.service   (LMB_UPGRADE_SYSTEMCTL)
+#   stub-upgrade-env wait-ready <instance> <timeout>            (LMB_UPGRADE_WAIT_READY)
+#   stub-upgrade-env verify <memberDir> --from-snapshot --shard S   (LMB_UPGRADE_VERIFY)
+# A shard member's metrics endpoint is the file $STUB_ROOT/metrics/S-M.prom (LMB_UPGRADE_METRICS_URL=file://...).
+# Every call is appended to $STUB_ROOT/calls.log. Knobs (environment):
+#   STUB_LINK=<live symlink>  a restart logs the release it points to
+#   STUB_FAIL=<regex>         restarting a matching instance fails (metrics gone) while the link points to
+#                             STUB_FAIL_ON (default: any release)
+#   STUB_VERIFY_FAIL=<regex>  verify of a matching member directory reports a divergence (exit 2)
+#   STUB_ABORT=<regex>        the first restart of a matching instance kills its whole process group (a crash
+#                             of lmb-upgrade; run it under setsid)
+# Restarting a node resets its lmb_cluster_day_snapshot_date (per process) and, if it was the leader, moves
+# leadership to the lowest other member (one election); it comes back with the leader's position.
+set -u
+root="${STUB_ROOT:?}"; log="$root/calls.log"
+setm() { sed -i "s/^$2 .*/$2 $3/" "$1"; }
+getm() { awk -v n="$2" '$1 == n { print $2 }' "$1" 2>/dev/null; }
+case "${1:?}" in
+  systemctl)
+    inst="${3#lmb@}"; inst="${inst%.service}"; rel="$(readlink -f "${STUB_LINK:-/nonexistent}")"
+    role=""; f=""
+    if [[ "$inst" =~ ^node-([0-9]+)-([0-9]+)$ ]]; then
+      s="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"; f="$root/metrics/$s-$m.prom"; role="$(getm "$f" lmb_cluster_role)"
+    fi
+    echo "restart $inst ${rel##*/} role=${role:-none}" >> "$log"
+    if [ -n "${STUB_ABORT:-}" ] && [[ "$inst" =~ $STUB_ABORT ]] && [ ! -e "$root/aborted" ]; then
+      touch "$root/aborted"; kill -KILL 0
+    fi
+    if [ -n "${STUB_FAIL:-}" ] && [[ "$inst" =~ $STUB_FAIL ]] && { [ -z "${STUB_FAIL_ON:-}" ] || [ "$rel" = "$(readlink -f "$STUB_FAIL_ON")" ]; }; then
+      [ -n "$f" ] && [ -f "$f" ] && mv "$f" "$f.down"
+      echo "stub: $inst failed to start" >&2; exit 1
+    fi
+    [ -n "$f" ] || exit 0
+    [ -f "$f" ] || [ ! -f "$f.down" ] || mv "$f.down" "$f"
+    if [ "$role" = 2 ]; then
+      for g in "$root/metrics/$s-"*.prom; do
+        [ "$g" = "$f" ] && continue; setm "$g" lmb_cluster_role 2; setm "$f" lmb_cluster_role 0; break
+      done
+    fi
+    for g in "$root/metrics/$s-"*.prom; do
+      [ "$(getm "$g" lmb_cluster_role)" = 2 ] || continue
+      for k in lmb_cluster_last_event_seq lmb_cluster_commit_position lmb_cluster_trading_date; do setm "$f" "$k" "$(getm "$g" "$k")"; done
+    done
+    setm "$f" lmb_cluster_day_snapshot_date 0 ;;
+  wait-ready)
+    echo "ready $2" >> "$log" ;;
+  verify)
+    dir="$2"; shift 2
+    echo "verify ${dir##*/} $* exists=$([ -d "$dir" ] && echo 1 || echo 0)" >> "$log"
+    if [ -n "${STUB_VERIFY_FAIL:-}" ] && [[ "$dir" =~ $STUB_VERIFY_FAIL ]]; then
+      printf 'DIVERGED shard ? dir %s\n  log [0, 900) from snapshot at 512\n  EVENT_BYTES at entry 7\n' "$dir"; exit 2
+    fi
+    [ -d "$dir" ] || { echo "verify failed: no $dir" >&2; exit 1; }
+    printf 'OK shard ? dir %s\n  log [512, 900) from snapshot at 512\n  entries 7 (unverified 0)\n' "$dir" ;;
+  *) echo "stub-upgrade-env: unknown command $1" >&2; exit 64 ;;
+esac

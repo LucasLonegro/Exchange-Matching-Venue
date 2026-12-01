@@ -84,6 +84,35 @@ class ReconcilerTest
     }
 
     @Test
+    void aCursorNoLongerRetainedReopensAtTheEarliestEvent() throws Exception
+    {
+        final String url = TestSupport.h2Url("tooold");
+        final Path data = TestSupport.dataDir();
+        final ControlPlane cp = start(TestSupport.config(url, data, "a"));
+        assertTrue(runUntil(venue, 10, 3_000, () -> allDefined(s0, SHARD0) && allDefined(s1, SHARD1) &&
+            limitsApplied(s0) && limitsApplied(s1), cp));
+        run(venue, 10, 300, cp);
+        final long cursor = cp.db().read(c -> Store.cursor(c, 0)).eventSeq();
+        cp.close();
+
+        // while it is away, shard 0 moves on (events nobody consumed) and retention purges all of them
+        for (int i = 0; i < 3; i++)
+        {
+            final byte[] halt = Commands.symbolState(9_000 + i, 1, SymbolState.HALTED, 0, 0, 0);
+            assertTrue(venue.commandClient(0).offer(new org.agrona.concurrent.UnsafeBuffer(halt), 0, halt.length));
+        }
+        assertTrue(venue.eventCount(0) > cursor);
+        venue.purgeBefore(0, venue.eventCount(0) + 1);
+        final ControlPlane again = start(TestSupport.config(url, data, "a"));
+        assertTrue(runUntil(venue, 10, 3_000, () -> again.engine().metrics().streamTooOldCount(0) >= 1, again));
+        run(venue, 10, 500, again);
+        assertEquals(1.0, again.engine().metrics().streamTooOldCount(0), "reopened once, not in a loop");
+        assertEquals(0.0, again.engine().metrics().streamTooOldCount(1));
+        assertTrue(again.db().read(c -> Store.cursor(c, 0)).eventSeq() >= cursor, "cursor never moves back");
+        again.close();
+    }
+
+    @Test
     void lostCommandsAreRetriedUntilTheirEffectIsObserved() throws Exception
     {
         venue.dropNextOffers(0, 5);

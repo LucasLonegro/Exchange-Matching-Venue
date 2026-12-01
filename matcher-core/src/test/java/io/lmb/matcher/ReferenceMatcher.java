@@ -68,7 +68,7 @@ final class ReferenceMatcher
         boolean enabled;
     }
 
-    record Pending(long timerId, long corr, long sym, int reason, int target)
+    record Pending(long timerId, long corr, long sym, int reason, int target, long latest)
     {
     }
 
@@ -76,6 +76,8 @@ final class ReferenceMatcher
     final LinkedHashMap<Integer, S> symbols = new LinkedHashMap<>();
     final LinkedHashMap<Integer, F> firms = new LinkedHashMap<>();
     final Map<String, Long> positions = new HashMap<>();
+    /** (firm, symbol) pairs in the order of their first accepted order: the matcher's firm-symbol creation order. */
+    final LinkedHashMap<String, int[]> firmSymbols = new LinkedHashMap<>();
     final Map<String, Object> dedupe = new HashMap<>(); // O (live) or String code
     final List<O> live = new ArrayList<>(); // orderId order
     final List<Pending> pending = new ArrayList<>();
@@ -104,7 +106,14 @@ final class ReferenceMatcher
         if (p != null)
         {
             pending.remove(p);
-            applyState(p.sym, p.target, p.corr, p.reason);
+            if (p.latest != 0 && now > p.latest)
+            {
+                out.add("CMDREJ corr=" + p.corr + " t=12 r=EXPIRED_TRANSITION");
+            }
+            else
+            {
+                applyState(p.sym, p.target, p.corr, p.reason);
+            }
         }
         out.add("APPLIED n=" + out.size() + " t=0");
         return out;
@@ -504,6 +513,7 @@ final class ReferenceMatcher
         o.tif = tif;
         o.firm = firm;
         o.sym = s;
+        firmSymbols.putIfAbsent(firm + "/" + s.id, new int[] {firm, s.id});
         dedupe.put(k, o);
         live.add(o);
         final TreeMap<String, long[]> before = levels();
@@ -955,7 +965,12 @@ final class ReferenceMatcher
         }
         if (d.effectiveTimeNs() > 0)
         {
-            pending.add(new Pending(++timerSeq, corr, d.symbolId(), d.reasonCode(), target));
+            if (d.latestTimeNs() != 0 && d.latestTimeNs() < d.effectiveTimeNs())
+            {
+                out.add("CMDREJ corr=" + corr + " t=12 r=MALFORMED");
+                return;
+            }
+            pending.add(new Pending(++timerSeq, corr, d.symbolId(), d.reasonCode(), target, d.latestTimeNs()));
             return;
         }
         applyState(d.symbolId(), target, corr, d.reasonCode());
@@ -1191,6 +1206,12 @@ final class ReferenceMatcher
         }
         final int closingDate = tradingDate;
         tradingDate = d.tradingDate();
+        // scheduled transitions of the closing day are cancelled first
+        for (final Pending p : pending)
+        {
+            out.add("CMDREJ corr=" + p.corr + " t=12 r=EXPIRED_TRANSITION");
+        }
+        pending.clear();
         final TreeMap<String, long[]> before = levels();
         int n = 0;
         for (final O o : new ArrayList<>(live))
@@ -1237,6 +1258,23 @@ final class ReferenceMatcher
             s.tradedToday = false;
         }
         out.add("DAYROLLED corr=" + d.correlationId() + " date=" + d.tradingDate() + " n=" + n);
+        // day-start header: every non-removed symbol's definition, then the non-zero carried positions
+        for (final S s : symbols.values())
+        {
+            if (s.state != 6)
+            {
+                out.add("SYMDEF corr=" + d.correlationId() + " sym=" + s.id + " tick=" + s.tick + " lot=" + s.lot + " ref=" +
+                    s.ref + " max=" + s.maxQty + " bps=" + s.bps + " ticker=" + s.ticker + " state=" + STATES[s.state]);
+            }
+        }
+        for (final int[] fs : firmSymbols.values())
+        {
+            final long net = positions.getOrDefault(fs[0] + "/" + fs[1], 0L);
+            if (net != 0)
+            {
+                out.add("POSCARRIED date=" + d.tradingDate() + " f=" + fs[0] + " sym=" + fs[1] + " net=" + net);
+            }
+        }
     }
 
     void traded(final S s, final long px)

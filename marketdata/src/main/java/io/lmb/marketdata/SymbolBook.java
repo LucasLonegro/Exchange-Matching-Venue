@@ -9,6 +9,8 @@ public final class SymbolBook
     public final OrderBook book = new OrderBook();
     final byte[] ticker = new byte[8];
     int shardId = -1;
+    /** Feed session of the symbol (its shard's): SeqHeader.sessionId of every message. */
+    long sessionId;
     long seq;
     long lastTransactTimeNs;
     long tickSize;
@@ -42,6 +44,11 @@ public final class SymbolBook
     public long seq()
     {
         return seq;
+    }
+
+    public long sessionId()
+    {
+        return sessionId;
     }
 
     public int state()
@@ -94,6 +101,12 @@ public final class SymbolBook
     public int closeTradingDate()
     {
         return closeTradingDate;
+    }
+
+    /** Raw CloseSource of the last ClosingPrice (255 = none). */
+    public short closeSource()
+    {
+        return closeSource;
     }
 
     /** Raw StateCause of the last SymbolStatus (255 = none). */

@@ -7,6 +7,7 @@ import io.lmb.sbe.ClosingPriceDecoder;
 import io.lmb.sbe.CommandAppliedDecoder;
 import io.lmb.sbe.CommandRejectedDecoder;
 import io.lmb.sbe.DayRolledDecoder;
+import io.lmb.sbe.PositionCarriedDecoder;
 import io.lmb.sbe.ExecutionReportDecoder;
 import io.lmb.sbe.MassCancelDoneDecoder;
 import io.lmb.sbe.MessageHeaderDecoder;
@@ -122,6 +123,12 @@ final class Ev
         return new ClosingPriceDecoder().wrap(buf, HDR, ClosingPriceDecoder.BLOCK_LENGTH, ClosingPriceDecoder.SCHEMA_VERSION);
     }
 
+    PositionCarriedDecoder positionCarried()
+    {
+        check(PositionCarriedDecoder.TEMPLATE_ID);
+        return new PositionCarriedDecoder().wrap(buf, HDR, PositionCarriedDecoder.BLOCK_LENGTH, PositionCarriedDecoder.SCHEMA_VERSION);
+    }
+
     private void check(final int t)
     {
         if (templateId != t)
@@ -214,6 +221,12 @@ final class Ev
                 final ClosingPriceDecoder d = closingPrice();
                 return "CLOSE sym=" + d.symbolId() + " px=" + d.price() + " prev=" + d.previousClose() + " date=" +
                     d.tradingDate() + " src=" + d.source();
+            }
+            case PositionCarriedDecoder.TEMPLATE_ID:
+            {
+                final PositionCarriedDecoder d = positionCarried();
+                return "POSCARRIED date=" + d.tradingDate() + " f=" + d.firmId() + " sym=" + d.symbolId() + " net=" +
+                    d.netPosition();
             }
             case CommandAppliedDecoder.TEMPLATE_ID:
             {

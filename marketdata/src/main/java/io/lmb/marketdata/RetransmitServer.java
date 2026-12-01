@@ -36,7 +36,9 @@ import java.util.function.IntFunction;
  * <p>Status rules: UNKNOWN_SYMBOL if the symbol never published; INVALID_RANGE if fromSeq < 1 or
  * toSeq < fromSeq; TOO_OLD if fromSeq is older than the oldest message held (use the snapshot channel);
  * otherwise OK with fromSeq..min(toSeq, lastSeq, fromSeq + maxPerRequest - 1), possibly empty when
- * fromSeq is beyond lastSeq. Clients re-request the remainder of a capped range.
+ * fromSeq is beyond lastSeq. Clients re-request the remainder of a capped range. WRONG_SESSION (checked
+ * before the range) if the request's sessionId is not the symbol's current feed session: the response carries
+ * the current one; an older session's messages are gone, take a snapshot.
  */
 public final class RetransmitServer implements AutoCloseable
 {
@@ -162,12 +164,14 @@ public final class RetransmitServer implements AutoCloseable
                 final long fromSeq = request.fromSeq();
                 final long toSeq = request.toSeq();
                 final int symbolId = (int)request.symbolId();
+                final long requestSession = request.sessionId();
 
                 RetransmitStatus status = RetransmitStatus.OK;
                 range.count = 0;
                 range.bytes = 0;
                 range.oldestSeq = 0;
                 range.lastSeq = 0;
+                range.session = 0;
                 range.fromSeq = fromSeq;
                 range.toSeq = fromSeq - 1;
                 final RetransmitHistory.SymbolHistory h = history.get(symbolId);
@@ -182,6 +186,15 @@ public final class RetransmitServer implements AutoCloseable
                     metrics.retransmitInvalid.incrementAndGet();
                     range.oldestSeq = h.oldestSeq();
                     range.lastSeq = h.lastSeq();
+                    range.session = h.session();
+                }
+                else if (requestSession != h.session())
+                {
+                    status = RetransmitStatus.WRONG_SESSION;
+                    metrics.retransmitWrongSession.incrementAndGet();
+                    range.oldestSeq = h.oldestSeq();
+                    range.lastSeq = h.lastSeq();
+                    range.session = h.session();
                 }
                 else
                 {
@@ -208,7 +221,8 @@ public final class RetransmitServer implements AutoCloseable
                     .lastSeq(range.lastSeq)
                     .symbolId(symbolId)
                     .messageCount(count)
-                    .status(status);
+                    .status(status)
+                    .sessionId(range.session);
                 os.write(out, 0, responseHead + bytes);
                 os.flush();
             }
@@ -250,11 +264,13 @@ public final class RetransmitServer implements AutoCloseable
         final RetransmitHistory.SymbolHistory h = history.get(symbolId);
         int count = 0;
         long lastSeq = 0;
+        long session = 0;
         if (frames != null)
         {
             final UnsafeBuffer f = new UnsafeBuffer(frames);
             // SnapshotBegin.lastSeq is the first body field of the first frame.
             lastSeq = f.getLong(MdWire.FRAME_PREFIX_LENGTH + MdWire.HEADER_LENGTH, MdWire.ORDER);
+            session = MdWire.snapshotSessionId(f, MdWire.FRAME_PREFIX_LENGTH);
             for (int pos = 0; pos < frames.length; pos += MdWire.FRAME_PREFIX_LENGTH + MdWire.frameLength(f, pos))
             {
                 count++;
@@ -275,7 +291,8 @@ public final class RetransmitServer implements AutoCloseable
             .lastSeq(lastSeq)
             .symbolId(symbolId)
             .messageCount(count)
-            .status(frames == null ? RetransmitStatus.UNKNOWN_SYMBOL : RetransmitStatus.OK);
+            .status(frames == null ? RetransmitStatus.UNKNOWN_SYMBOL : RetransmitStatus.OK)
+            .sessionId(session);
         os.write(out.byteArray(), 0, head);
         if (frames != null)
         {

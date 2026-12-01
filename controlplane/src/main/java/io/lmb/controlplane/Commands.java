@@ -37,13 +37,17 @@ public final class Commands
         return copy(b, MessageHeaderEncoder.ENCODED_LENGTH + e.encodedLength());
     }
 
-    /** symbolId {@link #ALL_SYMBOLS} = every symbol on the shard. */
+    /**
+     * symbolId {@link #ALL_SYMBOLS} = every symbol on the shard. A scheduled one (effectiveTimeNs > 0) applies only if
+     * its timer fires by latestTimeNs (0 = no limit); later, the matcher rejects it with EXPIRED_TRANSITION.
+     */
     public static byte[] symbolState(final long correlationId, final long symbolId, final SymbolState target,
-        final long effectiveTimeNs, final int reasonCode)
+        final long effectiveTimeNs, final long latestTimeNs, final int reasonCode)
     {
         final UnsafeBuffer b = new UnsafeBuffer(new byte[64]);
         final SymbolStateCommandEncoder e = new SymbolStateCommandEncoder().wrapAndApplyHeader(b, 0, new MessageHeaderEncoder());
-        e.correlationId(correlationId).effectiveTimeNs(effectiveTimeNs).symbolId(symbolId).reasonCode(reasonCode).targetState(target);
+        e.correlationId(correlationId).effectiveTimeNs(effectiveTimeNs).latestTimeNs(latestTimeNs).symbolId(symbolId)
+            .reasonCode(reasonCode).targetState(target);
         return copy(b, MessageHeaderEncoder.ENCODED_LENGTH + e.encodedLength());
     }
 

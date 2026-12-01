@@ -25,10 +25,20 @@ import java.util.List;
  * position at or before the requested eventSeq: following the live recording for the current segment,
  * bounded for older ones (the consumer then asks again for the rest). Runs on its own thread; the
  * replays themselves are performed by the Archive, so a slow consumer only slows its own replay.
+ *
+ * <p>Start values: {@link EventProtocol#LATEST} = this member's last seq, {@link EventProtocol#DAY_START}
+ * = its latest day start but never before its first retained seq - 1, {@link EventProtocol#EARLIEST} =
+ * its first retained seq - 1; the resolved afterSeq is reported in REPLAY_STARTED. A member that has not
+ * applied the latest DayRolled yet resolves DAY_START to the previous day start.
+ *
+ * <p>A request that lands while the {@link EventStore} rolls to a new segment (the live recording is
+ * stopped but the index does not show its successor yet) is deferred for up to {@link #ROLL_WAIT_NS}
+ * instead of being refused.
  */
 public final class EventStreamServer implements Agent
 {
     private static final Logger LOG = LoggerFactory.getLogger(EventStreamServer.class);
+    static final long ROLL_WAIT_NS = 1_000_000_000L;
 
     private final Aeron aeron;
     private final AeronArchive.Context archiveContext;
@@ -37,6 +47,7 @@ public final class EventStreamServer implements Agent
     private final String controlChannel;
     private final Long2ObjectHashMap<Session> sessions = new Long2ObjectHashMap<>();
     private final List<Session> expired = new ArrayList<>();
+    private final List<Session> deferred = new ArrayList<>();
     private final UnsafeBuffer buffer = new UnsafeBuffer(ByteBuffer.allocateDirect(EventProtocol.MAX_MESSAGE_LENGTH));
     private final FragmentHandler handler = this::onMessage;
 
@@ -53,6 +64,11 @@ public final class EventStreamServer implements Agent
         long correlationId;
         long replaySessionId = Aeron.NULL_VALUE;
         long lastSeenNs;
+        long requestedAfter;
+        String dataEndpoint;
+        int dataStreamId;
+        /** != 0 while the request waits for a segment roll to finish. */
+        long deferredUntilNs;
         final UnsafeBuffer pending = new UnsafeBuffer(new byte[EventProtocol.MAX_MESSAGE_LENGTH]);
         int pendingLength;
 
@@ -101,6 +117,10 @@ public final class EventStreamServer implements Agent
     {
         int work = controlSub.poll(handler, 16);
         final long now = System.nanoTime();
+        if (!deferred.isEmpty())
+        {
+            work += retryDeferred(now);
+        }
         if (now - nextHeartbeatNs >= 0)
         {
             nextHeartbeatNs = now + config.eventHeartbeatIntervalNs;
@@ -180,6 +200,25 @@ public final class EventStreamServer implements Agent
         }
     }
 
+    private int retryDeferred(final long now)
+    {
+        int work = 0;
+        for (int i = deferred.size() - 1; i >= 0; i--)
+        {
+            final Session s = deferred.get(i);
+            if (s.deferredUntilNs == 0 || sessions.get(s.clientId) != s)
+            {
+                deferred.remove(i);
+            }
+            else if (serve(s, now))
+            {
+                deferred.remove(i);
+                work++;
+            }
+        }
+        return work;
+    }
+
     private void onRequest(final DirectBuffer b, final int o, final long now)
     {
         final long clientId = EventProtocol.requestClientId(b, o);
@@ -206,6 +245,10 @@ public final class EventStreamServer implements Agent
         stopReplay(s);
         s.correlationId = correlationId;
         s.lastSeenNs = now;
+        s.requestedAfter = requestedAfter;
+        s.dataEndpoint = dataEndpoint;
+        s.dataStreamId = dataStreamId;
+        s.deferredUntilNs = 0;
         requestsServed++;
 
         final int leader = index.leaderMemberId();
@@ -224,9 +267,48 @@ public final class EventStreamServer implements Agent
             unavailable(s, EventProtocol.REASON_BUSY, leader);
             return;
         }
+        if (requestedAfter < EventProtocol.EARLIEST)
+        {
+            unavailable(s, EventProtocol.REASON_ERROR, leader);
+            return;
+        }
+        if (!serve(s, now))
+        {
+            s.deferredUntilNs = now + ROLL_WAIT_NS;
+            if (!deferred.contains(s))
+            {
+                deferred.add(s);
+            }
+        }
+    }
 
+    /** The afterSeq a request start value stands for on this member. */
+    static long resolveAfter(final long requestedAfter, final EventIndex index)
+    {
         final long lastSeq = index.lastSeq();
-        final long after = requestedAfter == EventProtocol.LATEST ? lastSeq : requestedAfter;
+        final long first = index.firstSeq();
+        final long floor = first > 0 ? first - 1 : lastSeq;
+        if (requestedAfter == EventProtocol.LATEST)
+        {
+            return lastSeq;
+        }
+        if (requestedAfter == EventProtocol.DAY_START)
+        {
+            return Math.max(index.latestDayStart(), floor);
+        }
+        if (requestedAfter == EventProtocol.EARLIEST)
+        {
+            return floor;
+        }
+        return requestedAfter;
+    }
+
+    /** Starts the replay for the session's request or answers UNAVAILABLE; false = deferred (segment roll). */
+    private boolean serve(final Session s, final long now)
+    {
+        final int leader = index.leaderMemberId();
+        final long lastSeq = index.lastSeq();
+        final long after = resolveAfter(s.requestedAfter, index);
         final long wanted = after + 1;
         final EventIndex.Segment live = index.liveSegment();
         EventIndex.Segment segment = index.segmentFor(wanted);
@@ -234,35 +316,55 @@ public final class EventStreamServer implements Agent
         {
             segment = live; // at or beyond the live edge (this member may also be lagging): follow live
         }
+        final boolean rolling = now - s.deferredUntilNs < 0 || s.deferredUntilNs == 0;
         if (segment == null)
         {
+            if (live == null && index.isReady() && wanted > lastSeq && rolling)
+            {
+                return false;
+            }
             final long first = index.firstSeq();
             unavailable(s, wanted < first || first == 0 ? EventProtocol.REASON_TOO_OLD : EventProtocol.REASON_GAP, leader);
-            return;
+            s.deferredUntilNs = 0;
+            return true;
         }
 
         try
         {
             final boolean following = segment.isLive();
             final long maxPosition = following ? archive.getRecordingPosition(segment.recordingId()) : Long.MAX_VALUE;
+            if (following && maxPosition == AeronArchive.NULL_POSITION)
+            {
+                // the live recording was just stopped by a segment roll: wait for the index to show the next one
+                if (rolling)
+                {
+                    return false;
+                }
+                s.deferredUntilNs = 0;
+                unavailable(s, EventProtocol.REASON_NOT_READY, leader);
+                return true;
+            }
+            s.deferredUntilNs = 0;
             final long position = segment.floorPosition(wanted, maxPosition);
-            final String replayChannel = "aeron:udp?endpoint=" + dataEndpoint;
+            final String replayChannel = "aeron:udp?endpoint=" + s.dataEndpoint;
             final long replaySessionId = archive.startReplay(
                 segment.recordingId(), position,
                 following ? AeronArchive.REPLAY_ALL_AND_FOLLOW : AeronArchive.REPLAY_ALL_AND_STOP,
-                replayChannel, dataStreamId);
+                replayChannel, s.dataStreamId);
             s.replaySessionId = replaySessionId;
             final long end = following ? -1 : segment.lastSeq();
-            respond(s, EventProtocol.encodeReplayStarted(s.pending, 0, correlationId, replaySessionId, after, end,
+            respond(s, EventProtocol.encodeReplayStarted(s.pending, 0, s.correlationId, replaySessionId, after, end,
                 config.memberId, leader, index.firstSeq(), lastSeq));
             LOG.debug("consumer {}: replay {} of recording {} from position {} (after eventSeq {}, end {})",
-                clientId, replaySessionId, segment.recordingId(), position, after, end);
+                s.clientId, replaySessionId, segment.recordingId(), position, after, end);
         }
         catch (final RuntimeException e)
         {
-            LOG.warn("consumer {}: cannot start replay after eventSeq {}: {}", clientId, after, e.toString());
+            s.deferredUntilNs = 0;
+            LOG.warn("consumer {}: cannot start replay after eventSeq {}: {}", s.clientId, after, e.toString());
             unavailable(s, EventProtocol.REASON_ERROR, leader);
         }
+        return true;
     }
 
     private void unavailable(final Session s, final int reason, final int leader)
@@ -298,6 +400,7 @@ public final class EventStreamServer implements Agent
 
     private void endSession(final Session s)
     {
+        s.deferredUntilNs = 0;
         stopReplay(s);
         CloseHelper.quietClose(s.responsePub);
         sessions.remove(s.clientId);

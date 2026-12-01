@@ -16,6 +16,11 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * Restart dedupe: events at or below the sink's cursor (redelivery after reconnect, index granularity,
  * restart) are dropped. A gap (eventSeq > last + 1) fails the attempt. Any failure closes the sink
  * without a checkpoint and re-opens it from its durable cursor after {@code restartBackoffMs}.
+ *
+ * <p>Cursor older than the retained stream: when a shard's reader reports {@link EventStreamClient#isTooOld()}
+ * the runner logs it once, reopens that shard at {@link VenueClients#EARLIEST} and, at the first event after the
+ * hole, calls {@link PostTradeSink#onGap} (counted in {@link #gaps} and {@link #gapEvents}), then continues. It
+ * never retries the purged cursor forever.
  */
 public final class SinkRunner implements AutoCloseable
 {
@@ -29,12 +34,18 @@ public final class SinkRunner implements AutoCloseable
     private final Thread thread;
     private final AtomicLongArray lastSeq;
     private final boolean[] caughtUpShard;
+    /** Reopened at EARLIEST after a TOO_OLD cursor: the next event that does not follow the cursor is the gap's end. */
+    private final boolean[] reopenedEarliest;
     private final IdleStrategy idle = new BackoffIdleStrategy(1, 10, TimeUnit.MICROSECONDS.toNanos(10),
         TimeUnit.MILLISECONDS.toNanos(1));
 
     public final AtomicLong events = new AtomicLong();
     public final AtomicLong duplicates = new AtomicLong();
     public final AtomicLong restarts = new AtomicLong();
+    /** Cursors found older than the retained stream (each one a recorded gap). */
+    public final AtomicLong gaps = new AtomicLong();
+    /** Events lost in those gaps. */
+    public final AtomicLong gapEvents = new AtomicLong();
 
     private volatile boolean running = true;
     private volatile boolean up;
@@ -54,6 +65,7 @@ public final class SinkRunner implements AutoCloseable
         this.restartBackoffMs = restartBackoffMs;
         this.lastSeq = new AtomicLongArray(shards);
         this.caughtUpShard = new boolean[shards];
+        this.reopenedEarliest = new boolean[shards];
         this.thread = new Thread(this::run, "sink-" + sink.name());
     }
 
@@ -117,6 +129,12 @@ public final class SinkRunner implements AutoCloseable
                         currentShard = s;
                         final int n = streams[s].poll(handler, pollLimit);
                         work += n;
+                        if (n == 0 && streams[s].isTooOld())
+                        {
+                            reopenAtEarliest(s);
+                            work++;
+                            continue;
+                        }
                         if (!caughtUpShard[s] && n < pollLimit && streams[s].isConnected())
                         {
                             caughtUpShard[s] = true;
@@ -154,9 +172,29 @@ public final class SinkRunner implements AutoCloseable
         for (int s = 0; s < shards; s++)
         {
             lastSeq.set(s, cursors[s]);
+            reopenedEarliest[s] = false;
             streams[s] = venue.eventStream(s, cursors[s]);
         }
         LOG.info("{}: opened after eventSeq {}", sink.name(), java.util.Arrays.toString(cursors));
+    }
+
+    private void reopenAtEarliest(final int s)
+    {
+        final long first = streams[s].firstRetainedSeq();
+        LOG.warn("{}: shard {}: the events after eventSeq {} are no longer retained (first retained {}); reopening at " +
+            "the earliest retained event, the gap is recorded by the sink", sink.name(), s, lastSeq.get(s),
+            first == 0 ? "unknown" : Long.toString(first));
+        try
+        {
+            streams[s].close();
+        }
+        catch (final RuntimeException e)
+        {
+            LOG.warn("{}: closing an event stream failed", sink.name(), e);
+        }
+        streams[s] = null;
+        streams[s] = venue.eventStream(s, VenueClients.EARLIEST);
+        reopenedEarliest[s] = true;
     }
 
     private void closeAll(final boolean clean)
@@ -199,7 +237,26 @@ public final class SinkRunner implements AutoCloseable
             duplicates.incrementAndGet();
             return;
         }
-        if (seq != last + 1)
+        if (seq != last + 1 && reopenedEarliest[s])
+        {
+            LOG.warn("{}: shard {}: events {}..{} lost (not retained); continuing at eventSeq {}", sink.name(), s,
+                last + 1, seq - 1, seq);
+            try
+            {
+                sink.onGap(s, last, seq);
+            }
+            catch (final RuntimeException e)
+            {
+                throw e;
+            }
+            catch (final Exception e)
+            {
+                throw new SinkException(e);
+            }
+            gaps.incrementAndGet();
+            gapEvents.addAndGet(seq - last - 1);
+        }
+        else if (seq != last + 1)
         {
             throw new IllegalStateException(sink.name() + ": event gap on shard " + s + ": expected eventSeq " +
                 (last + 1) + ", got " + seq);
@@ -217,6 +274,7 @@ public final class SinkRunner implements AutoCloseable
             throw new SinkException(e);
         }
         lastSeq.set(s, seq);
+        reopenedEarliest[s] = false;
         events.incrementAndGet();
     }
 

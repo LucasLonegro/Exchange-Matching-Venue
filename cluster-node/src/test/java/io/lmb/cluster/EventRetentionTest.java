@@ -17,21 +17,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Timeout(120)
 class EventRetentionTest
 {
+    private static final long[] NO_SEQS = { 10, 20, 30, 40 };
+
     @Test
     void purgeCountKeepsAContiguousNewestRun()
     {
         final long now = 1_000_000;
         final long[] stops = { now - 5000, now - 4000, now - 100, now - 50 };
-        assertEquals(0, EventRetention.NONE.purgeCount(stops, 4, now));
-        assertEquals(1, new EventRetention(3, 0, 1).purgeCount(stops, 4, now));
-        assertEquals(0, new EventRetention(4, 0, 1).purgeCount(stops, 4, now));
-        assertEquals(2, new EventRetention(0, 1000, 1).purgeCount(stops, 4, now));
-        assertEquals(3, new EventRetention(1, 1000, 1).purgeCount(stops, 4, now), "the stricter rule wins");
-        assertEquals(4, new EventRetention(0, 10, 1).purgeCount(stops, 4, now));
+        assertEquals(0, EventRetention.NONE.purgeCount(stops, NO_SEQS, 4, now, 0));
+        assertEquals(1, new EventRetention(3, 0, 0, 1).purgeCount(stops, NO_SEQS, 4, now, 0));
+        assertEquals(0, new EventRetention(4, 0, 0, 1).purgeCount(stops, NO_SEQS, 4, now, 0));
+        assertEquals(2, new EventRetention(0, 1000, 0, 1).purgeCount(stops, NO_SEQS, 4, now, 0));
+        assertEquals(3, new EventRetention(1, 1000, 0, 1).purgeCount(stops, NO_SEQS, 4, now, 0), "the stricter rule wins");
+        assertEquals(4, new EventRetention(0, 10, 0, 1).purgeCount(stops, NO_SEQS, 4, now, 0));
         // an old segment after a young one (clock step) does not punch a hole: only a prefix is purged
         final long[] unordered = { now - 100, now - 5000 };
-        assertEquals(0, new EventRetention(0, 1000, 1).purgeCount(unordered, 2, now));
-        assertEquals(0, new EventRetention(0, 1000, 1).purgeCount(new long[0], 0, now));
+        assertEquals(0, new EventRetention(0, 1000, 0, 1).purgeCount(unordered, NO_SEQS, 2, now, 0));
+        assertEquals(0, new EventRetention(0, 1000, 0, 1).purgeCount(new long[0], new long[0], 0, now, 0));
+    }
+
+    @Test
+    void dayRuleKeepsTheClosedSegmentsOfTheLastDays()
+    {
+        final EventRetention oneDay = new EventRetention(0, 0, 1, 1);
+        final long[] dayStarts = { 10, 20, 30 };
+        assertEquals(0, oneDay.dayCutoffSeq(dayStarts, 1), "a single day start: nothing before it to drop");
+        assertEquals(10, oneDay.dayCutoffSeq(dayStarts, 2));
+        assertEquals(20, oneDay.dayCutoffSeq(dayStarts, 3));
+        assertEquals(10, new EventRetention(0, 0, 2, 1).dayCutoffSeq(dayStarts, 3));
+        assertEquals(0, EventRetention.NONE.dayCutoffSeq(dayStarts, 3));
+        // segments [1..10] [11..15] [16..20] (restart mid-day) [21..30], live after 30
+        final long[] stops = { 1, 2, 3, 4 };
+        final long[] lastSeqs = { 10, 15, 20, 30 };
+        assertEquals(3, oneDay.purgeCount(stops, lastSeqs, 4, 5, 20), "both segments of the day 11..20 go");
+        assertEquals(1, new EventRetention(0, 0, 2, 1).purgeCount(stops, lastSeqs, 4, 5, 10));
+        assertEquals(0, oneDay.purgeCount(stops, lastSeqs, 4, 5, 0));
+        assertEquals(4, new EventRetention(0, 1, 1, 1).purgeCount(stops, lastSeqs, 4, 10, 20), "the stricter rule wins");
     }
 
     @Test
@@ -40,7 +61,7 @@ class EventRetentionTest
         try (TestCluster cluster = new TestCluster("retention", 1, 31960))
         {
             final NodeConfig keepOne = cluster.config(0);
-            keepOne.eventRetention = new EventRetention(1, 0, TimeUnit.MILLISECONDS.toNanos(50));
+            keepOne.eventRetention = new EventRetention(1, 0, 0, TimeUnit.MILLISECONDS.toNanos(50));
             final ClusterVenueClients clients = cluster.clients("retention");
 
             // three service starts => segments 1 and 2 closed, 3 live
@@ -102,7 +123,7 @@ class EventRetentionTest
             // restart with an age limit only: every closed segment goes, the stream continues in a new segment
             cluster.stop(0);
             final NodeConfig byAge = cluster.config(0);
-            byAge.eventRetention = new EventRetention(0, 300, TimeUnit.MILLISECONDS.toNanos(50));
+            byAge.eventRetention = new EventRetention(0, 300, 0, TimeUnit.MILLISECONDS.toNanos(50));
             final ClusterNode aged = cluster.start(byAge);
             cluster.awaitLeader();
             final EventStore agedStore = aged.service().store();

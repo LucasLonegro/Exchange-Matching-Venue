@@ -34,7 +34,7 @@ class SchedulerTest
     private void start(final long startNs) throws Exception
     {
         venue = new InMemoryVenue(startNs, s0, s1);
-        final ControlPlaneConfig cfg = TestSupport.config(TestSupport.h2Url("sched"), TestSupport.dataDir(), "a");
+        final ControlPlaneConfig cfg = TestSupport.newYork(TestSupport.config(TestSupport.h2Url("sched"), TestSupport.dataDir(), "a"));
         cfg.schedulerEnabled = true;
         cfg.enforce = true;
         cfg.schedulerLeadMs = 60_000;
@@ -129,7 +129,7 @@ class SchedulerTest
     @Test
     void calendarHandlesWeekendsHolidaysAndHalfDays()
     {
-        final ControlPlaneConfig cfg = new ControlPlaneConfig();
+        final ControlPlaneConfig cfg = TestSupport.newYork(new ControlPlaneConfig());
         final TradingCalendar cal = TradingCalendar.from(cfg, List.of(
             new Store.CalendarRow(20261126, false, null, null, null, null, null, null, "Thanksgiving"),
             new Store.CalendarRow(20261127, true, null, null, null, "12:55", "13:00", null, "half day")));

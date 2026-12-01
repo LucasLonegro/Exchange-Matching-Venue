@@ -1,9 +1,9 @@
 # One LMB process: lmb@<service>-<id>.service, e.g. lmb@node-3-0, lmb@gateway-1, lmb@replayer-7.
 # Configuration: /etc/lmb/lmb.env, /etc/lmb/<service>.env, /etc/lmb/instances/<service>-<id>.env
-# (read by /opt/lmb/bin/lmb-service). `systemctl start` returns once the process printed LMB_READY.
+# (read by /opt/lmb/current/bin/lmb-service). `systemctl start` returns once the process printed LMB_READY.
 [Unit]
 Description=LMB %i
-Documentation=file:///opt/lmb/docs/operations.md
+Documentation=file:///opt/lmb/current/docs/operations.md
 # The process attaches to its own Aeron C media driver; if the driver stops, so does the process.
 BindsTo=lmb-aeronmd@%i.service
 After=lmb-aeronmd@%i.service network-online.target time-sync.target
@@ -18,9 +18,9 @@ StartLimitBurst=3
 Type=exec
 User=lmb
 Group=lmb
-ExecStart=/opt/lmb/bin/lmb-service %i
+ExecStart=/opt/lmb/current/bin/lmb-service %i
 # '+': needs to read the journal of this invocation.
-ExecStartPost=+/opt/lmb/bin/lmb-wait-ready %i 600
+ExecStartPost=+/opt/lmb/current/bin/lmb-wait-ready %i 600
 TimeoutStartSec=660
 Restart=on-failure
 RestartSec=5

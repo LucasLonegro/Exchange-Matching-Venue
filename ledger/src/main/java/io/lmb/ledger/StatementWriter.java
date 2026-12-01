@@ -18,18 +18,19 @@ import java.util.stream.Stream;
  * Daily statement files, from the database: {@code <dir>/<yyyymmdd>/summary.csv} (one line per firm, the
  * {@code ledger_statement} row) and {@code <dir>/<yyyymmdd>/firm-<firmId>.csv} (the firm's position lines, the
  * {@code ledger_daily_position} rows, with the average cost). Amounts are integer cents; an empty field is no price.
- * A date's directory is written under a temporary name and renamed into place, so it is either complete or absent;
+ * When a gap covers the date, {@code gaps.txt} says which events are lost. A date's directory is written under a
+ * temporary name and renamed into place, so it is either complete or absent;
  * files are regenerated from the database when missing, so they never need a backup of their own.
  */
 final class StatementWriter
 {
     static final String[] SUMMARY_COLUMNS = {"trading_date", "firm_id", "cash_flow_day", "cash_balance", "market_value",
         "equity", "realised_pnl_day", "realised_pnl_total", "unrealised_pnl", "pnl_day", "buy_notional", "sell_notional",
-        "trade_count", "open_positions"};
+        "trade_count", "open_positions", "adjustment_day", "gap"};
     static final String[] POSITION_COLUMNS = {"trading_date", "firm_id", "symbol_id", "ticker", "open_qty", "bought_qty",
         "sold_qty", "close_qty", "buy_notional", "sell_notional", "cost_basis", "close_price", "close_source",
         "market_value", "unrealised_pnl", "realised_pnl_day", "realised_pnl_total", "pnl_day", "cash_flow_day",
-        "cash_total", "trade_count"};
+        "cash_total", "trade_count", "adjustment_qty", "adjustment_value", "note"};
     private static final int CLOSE_QTY = 7;
     private static final int COST_BASIS = 10;
 
@@ -69,7 +70,24 @@ final class StatementWriter
                 line(w, row);
             }
         }
+        final List<Object[]> gaps = store.gapRows(tradingDate);
+        if (!gaps.isEmpty())
+        {
+            try (Writer w = Files.newBufferedWriter(tmp.resolve("gaps.txt"), StandardCharsets.UTF_8))
+            {
+                w.write("The ledger lost part of the event stream around this date: cash, trades and PnL of the lost " +
+                    "events are unknown and not included. Positions were adopted from the matcher at the first day start " +
+                    "after the gap (lines noted ADJUSTED, columns adjustment_qty / adjustment_value).\n");
+                for (final Object[] g : gaps)
+                {
+                    w.write("shard " + g[0] + ": events " + (((Number)g[1]).longValue() + 1) + ".." +
+                        (((Number)g[2]).longValue() - 1) + " lost, trading dates " + g[3] + " to " +
+                        (g[4] == null ? "(not known yet)" : g[4]) + "\n");
+                }
+            }
+        }
         final TreeMap<Integer, Writer> perFirm = new TreeMap<>();
+
         try
         {
             for (final Object[] row : summary)

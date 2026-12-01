@@ -21,8 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Restart from {@code state.bin}: md_seq and message bytes continue exactly as an instance that never stopped,
- * events redelivered after the checkpoint are dropped by eventSeq, and a checkpoint that cannot be trusted
- * stops the publisher instead of publishing inconsistent sequence numbers. Engines are driven on the test
+ * events redelivered after the checkpoint are dropped by eventSeq, a checkpoint that cannot be trusted (unreadable,
+ * another base session, an older day, ahead of the stream) is discarded and the publisher starts fresh, and a stream
+ * that is not contiguous with the checkpoint stops the publisher. Engines are driven on the test
  * thread, so every run is deterministic.
  */
 class CheckpointRestartTest
@@ -129,6 +130,36 @@ class CheckpointRestartTest
         return n;
     }
 
+    /** Starts an engine on cfg (whose checkpoint must be discarded), drains it, checks it equals a fresh engine. */
+    private static void assertDiscardedAndFresh(final MdConfig cfg, final VenueDriver v, final long session)
+        throws IOException
+    {
+        final PublisherMetrics metrics = new PublisherMetrics();
+        final RetransmitHistory h = new RetransmitHistory(1 << 16);
+        final MarketDataEngine e = new MarketDataEngine(cfg, v.venue, h, null, null, metrics);
+        e.start();
+        drain(e, v, 0);
+        assertEquals(1, metrics.checkpointsDiscarded.get(), "checkpoint discarded");
+        final MdConfig freshCfg = engineConfig(v.venue.shardCount(), null, 1_000);
+        freshCfg.sessionId = session;
+        final RetransmitHistory hf = new RetransmitHistory(1 << 16);
+        final MarketDataEngine fresh = engine(freshCfg, v.venue, hf);
+        drain(fresh, v, 0);
+        assertSameMessages(messages(hf, fresh.builder()), messages(h, e.builder()));
+        e.close();
+        fresh.close();
+    }
+
+    static void assertSameMessages(final TreeMap<Integer, byte[][]> expected, final TreeMap<Integer, byte[][]> actual)
+    {
+        assertEquals(expected.keySet(), actual.keySet());
+        for (final int id : expected.keySet())
+        {
+            assertEquals(expected.get(id).length, actual.get(id).length, "symbol " + id + " final md_seq");
+        }
+        assertEquals(total(expected), assertSubsetOf(expected, actual));
+    }
+
     private static int total(final TreeMap<Integer, byte[][]> m)
     {
         return m.values().stream().mapToInt(a -> a.length).sum();
@@ -231,21 +262,14 @@ class CheckpointRestartTest
         final Path file = dir.resolve(StateCheckpoint.FILE_NAME);
         final byte[] good = Files.readAllBytes(file);
 
-        // Another sessionId: md_seq of this file belongs to another session.
+        // Another base sessionId, or a flipped byte (CRC): logged and discarded, the publisher starts fresh.
         final MdConfig otherSession = engineConfig(1, dir, 64);
         otherSession.sessionId = 2;
-        final IOException wrongSession = assertThrows(IOException.class,
-            () -> new MarketDataEngine(otherSession, v.venue, new RetransmitHistory(64), null, null, new PublisherMetrics()).start());
-        assertTrue(wrongSession.getMessage().contains("sessionId"), wrongSession.getMessage());
-
-        // A flipped byte fails the CRC.
+        assertDiscardedAndFresh(otherSession, v, 2);
         final byte[] bad = Arrays.copyOf(good, good.length);
         bad[good.length / 2] ^= 0x10;
         Files.write(file, bad);
-        final IOException corrupt = assertThrows(IOException.class,
-            () -> new MarketDataEngine(engineConfig(1, dir, 64), v.venue, new RetransmitHistory(64), null, null,
-                new PublisherMetrics()).start());
-        assertTrue(corrupt.getMessage().contains("CRC"), corrupt.getMessage());
+        assertDiscardedAndFresh(engineConfig(1, dir, 64), v, 1);
 
         // A stream that is not contiguous with the checkpoint (an event lost) is refused, not papered over.
         Files.write(file, good);
@@ -259,5 +283,66 @@ class CheckpointRestartTest
         e3.close();
         // A failed engine writes no final checkpoint: a restart resumes from the last consistent one.
         assertArrayEquals(good, Files.readAllBytes(file));
+    }
+
+    @Test
+    void checkpointFromAnOlderDayIsDiscardedAndThePublisherStartsAtTheDayStart() throws Exception
+    {
+        final VenueDriver v = TestSupport.venueWithSymbols(2);
+        final Path dir = tmp.resolve("md");
+        activity(v, 21, 5);
+        final RetransmitHistory hl = new RetransmitHistory(1 << 16);
+        final MarketDataEngine longRunning = engine(engineConfig(2, null, 64), v.venue, hl);
+        drain(longRunning, v, 0);
+        final MarketDataEngine e1 = engine(engineConfig(2, dir, 64), v.venue, new RetransmitHistory(64));
+        drain(e1, v, 0);
+        e1.close(); // checkpoint of the day before the roll
+
+        v.dayRollover(0, 20261118);
+        v.dayRollover(1, 20261118);
+        activity(v, 700, 5);
+        drain(longRunning, v, 0);
+        // the closing day is lost: retention purged it, only the day start (DayRolled) onwards is left
+        v.venue.purgeBefore(0, v.venue.dayStart(0));
+        v.venue.purgeBefore(1, v.venue.dayStart(1));
+        final PublisherMetrics metrics = new PublisherMetrics();
+        final RetransmitHistory h2 = new RetransmitHistory(1 << 16);
+        final MarketDataEngine e2 = new MarketDataEngine(engineConfig(2, dir, 64), v.venue, h2, null, null, metrics);
+        e2.start();
+        drain(e2, v, 0);
+        assertEquals(2, metrics.checkpointsDiscarded.get(), "each shard's checkpoint discarded");
+        for (int shard = 0; shard < 2; shard++)
+        {
+            assertEquals(20261118, e2.builder().session(shard));
+        }
+        // The long-running history restarted at the roll: both hold exactly the new session.
+        assertSameMessages(messages(hl, longRunning.builder()), messages(h2, e2.builder()));
+        // ... the closes of the lost day included, carried by the header
+        final IntArrayList ids = e2.builder().sortedSymbolIds();
+        for (int i = 0; i < ids.size(); i++)
+        {
+            final SymbolBook s = e2.builder().symbol(ids.getInt(i));
+            assertTrue(s.closeSource() != 255, "close of symbol " + ids.getInt(i));
+            assertEquals(longRunning.builder().symbol(ids.getInt(i)).closePrice(), s.closePrice());
+        }
+        e2.close();
+        longRunning.close();
+    }
+
+    @Test
+    void checkpointAheadOfTheStreamIsDiscardedNotWaitedOn() throws Exception
+    {
+        final VenueDriver v = TestSupport.venueWithSymbols(1);
+        final Path dir = tmp.resolve("md");
+        activity(v, 31, 8);
+        final MarketDataEngine e1 = engine(engineConfig(1, dir, 64), v.venue, new RetransmitHistory(64));
+        drain(e1, v, 0);
+        e1.close();
+
+        // The cluster is wiped: a new venue with fewer events than the checkpoint covers.
+        final VenueDriver wiped = TestSupport.venueWithSymbols(1);
+        activity(wiped, 32, 1);
+        assertTrue(wiped.venue.eventCount(0) < v.venue.eventCount(0));
+        assertDiscardedAndFresh(engineConfig(1, dir, 64), wiped, 1);
     }
 }

@@ -27,6 +27,8 @@ final class ShardChannel
     boolean connected;
     /** True once the live reader drained what was available at start (bootstrap). */
     boolean drained;
+    /** Reopens of the live reader at the day start after it reported TOO_OLD. */
+    long tooOldReopens;
 
     final ArrayDeque<InFlight> urgent = new ArrayDeque<>();
     final ArrayDeque<InFlight> normal = new ArrayDeque<>();

@@ -1,0 +1,11 @@
+# After the 19:00 day roll, long before the 07:00 pre-open (Paris). Not Persistent: a missed run must not fire at
+# boot during trading hours; the next night catches up. Disable it for calendar.cycleSec soak tests.
+[Unit]
+Description=LMB hosted: nightly FIX state reset
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 19:45:00 Europe/Paris
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

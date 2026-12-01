@@ -27,7 +27,9 @@ import java.nio.charset.StandardCharsets;
  * HEARTBEAT      correlationId:i64 memberId:i32 leaderMemberId:i32 firstSeq:i64 lastSeq:i64
  * </pre>
  *
- * firstSeq is the first eventSeq the member can replay, lastSeq the last one it has recorded.
+ * firstSeq is the first eventSeq the member can replay, lastSeq the last one it has recorded. REQUEST
+ * afterEventSeq is an eventSeq or one of {@link #LATEST}, {@link #DAY_START}, {@link #EARLIEST}; the member
+ * reports the afterSeq it resolved it to in REPLAY_STARTED.
  */
 public final class EventProtocol
 {
@@ -60,7 +62,12 @@ public final class EventProtocol
     /** The request was for another shard. */
     public static final int REASON_WRONG_SHARD = 6;
 
+    /** REQUEST afterEventSeq: the member's last seq. */
     public static final long LATEST = -1L;
+    /** REQUEST afterEventSeq: the member's latest day start (eventSeq of its latest DayRolled), never below EARLIEST. */
+    public static final long DAY_START = -2L;
+    /** REQUEST afterEventSeq: the member's first retained eventSeq - 1. */
+    public static final long EARLIEST = -3L;
 
     public static final int TYPE_OFFSET = 0;
     public static final int VERSION_OFFSET = 2;

@@ -41,6 +41,13 @@ import java.util.TreeMap;
  * client takes a TCP snapshot and continues from its lastSeq. A loss at the tail of the stream (nothing
  * follows it) is detected from the snapshot channel, whose snapshots carry the symbol's last seq.
  *
+ * <p>Feed sessions, per symbol: every sequenced message and snapshot carries the symbol's feed session
+ * (SeqHeader.sessionId / SnapshotBegin.sessionId; the packet header's is diagnostic only). A larger session is
+ * newer: the symbol is reset (book, state, reference, buffered messages) and expects seq 1, so a day roll
+ * raises no gap; messages of an older session are dropped as duplicates (the other feed, or a lagging server).
+ * Messages of the old session lost just before the switch are not recovered (the server only holds the current
+ * session). Retransmit requests carry the symbol's session; WRONG_SESSION with a newer one -> TCP snapshot.
+ *
  * <p>Single-threaded: call {@link #poll} from one thread. Recovery uses blocking TCP inside poll.
  * Steady state does not allocate except when buffering messages after a gap.
  */
@@ -72,8 +79,11 @@ public final class FeedClient implements AutoCloseable
         {
         }
 
-        /** The publisher's sessionId changed: every symbol was reset. */
-        default void onSessionChange(long sessionId)
+        /**
+         * The symbol entered a newer feed session (a day roll): it was reset and the next message delivered has
+         * seq 1, or a snapshot follows. Also called when the symbol's first session becomes known (previous -1).
+         */
+        default void onSessionChange(int symbolId, long previousSessionId, long sessionId)
         {
         }
     }
@@ -84,6 +94,7 @@ public final class FeedClient implements AutoCloseable
         public final int symbolId;
         public final OrderBook book = new OrderBook();
         long expected = 1;
+        long session = -1;
         String ticker = "";
         int state;
         final Reference reference = new Reference();
@@ -95,6 +106,12 @@ public final class FeedClient implements AutoCloseable
         Symbol(final int symbolId)
         {
             this.symbolId = symbolId;
+        }
+
+        /** The symbol's feed session (-1 = not seen yet). */
+        public long sessionId()
+        {
+            return session;
         }
 
         /** Seq of the last message applied (0 = none). */
@@ -221,6 +238,7 @@ public final class FeedClient implements AutoCloseable
         long lastSeq;
         int levelsExpected;
         int levelsReceived;
+        long session;
         int state;
         String ticker;
         final Reference reference = new Reference();
@@ -248,7 +266,9 @@ public final class FeedClient implements AutoCloseable
     private final SnapshotEndDecoder snapshotEnd = new SnapshotEndDecoder();
     private final byte[] tickerBytes = new byte[8];
 
-    private long sessionId = -1;
+    private long packetSessionId = -1;
+    private long sessionChanges;
+    private long staleSessionMessages;
     private long nowNs;
     private final long[] lastPacketSeq = new long[2];
     private final long[] lastReceiveNs = new long[2];
@@ -353,6 +373,24 @@ public final class FeedClient implements AutoCloseable
         return packetsLost;
     }
 
+    /** Symbols reset because they entered a newer feed session. */
+    public long sessionChanges()
+    {
+        return sessionChanges;
+    }
+
+    /** Messages and snapshots dropped because they belong to an older session than the symbol's. */
+    public long staleSessionMessages()
+    {
+        return staleSessionMessages;
+    }
+
+    /** sessionId of the last packet header (diagnostic: newest session among the publisher's shards). */
+    public long packetSessionId()
+    {
+        return packetSessionId;
+    }
+
     public long heartbeats()
     {
         return heartbeats;
@@ -408,18 +446,7 @@ public final class FeedClient implements AutoCloseable
         {
             return;
         }
-        final long session = MdWire.sessionId(b, 0);
-        if (session != sessionId)
-        {
-            if (sessionId != -1)
-            {
-                LOG.warn("feed sessionId changed {} -> {}: resetting every symbol", sessionId, session);
-                symbols.clear();
-                gaps.clear();
-            }
-            sessionId = session;
-            listener.onSessionChange(session);
-        }
+        packetSessionId = MdWire.sessionId(b, 0); // diagnostic only: sessions are per message
         final int feed = MdWire.feedId(b, 0) & 1;
         final int channel = MdWire.channel(b, 0);
         if (channel == MdWire.CHANNEL_INCREMENTAL)
@@ -470,9 +497,46 @@ public final class FeedClient implements AutoCloseable
         return s;
     }
 
+    /** False if session is older than the symbol's (stale: drop); a newer one resets the symbol first. */
+    private boolean acceptSession(final Symbol s, final long session)
+    {
+        if (session == s.session)
+        {
+            return true;
+        }
+        if (session < s.session)
+        {
+            staleSessionMessages++;
+            return false;
+        }
+        final long previous = s.session;
+        s.session = session;
+        if (previous != -1)
+        {
+            LOG.info("symbol {} feed session {} -> {}: reset", s.symbolId, previous, session);
+            s.book.clear();
+            s.state = 0;
+            s.ticker = "";
+            s.reference.copyFrom(new Reference());
+            s.pending.clear();
+            s.tailTarget = 0;
+            s.expected = 1;
+            s.gapSinceNs = 0;
+            gaps.remove(s);
+            sessionChanges++;
+        }
+        listener.onSessionChange(s.symbolId, previous, session);
+        return true;
+    }
+
     private void onSequenced(final DirectBuffer b, final int o, final int len)
     {
         final Symbol s = symbolFor(MdWire.symbolId(b, o));
+        if (!acceptSession(s, MdWire.messageSessionId(b, o)))
+        {
+            duplicates++;
+            return;
+        }
         final long seq = MdWire.seq(b, o);
         if (seq < s.expected)
         {
@@ -610,6 +674,7 @@ public final class FeedClient implements AutoCloseable
                 final Symbol s = symbolFor((int)snapshotBegin.symbolId());
                 final SnapshotAssembly a = new SnapshotAssembly();
                 a.lastSeq = snapshotBegin.lastSeq();
+                a.session = snapshotBegin.sessionId();
                 a.levelsExpected = (int)(snapshotBegin.bidLevels() + snapshotBegin.askLevels());
                 a.state = snapshotBegin.stateRaw();
                 final Reference r = a.reference;
@@ -659,6 +724,10 @@ public final class FeedClient implements AutoCloseable
                 }
                 final SnapshotAssembly a = s.assembly;
                 s.assembly = null;
+                if (!acceptSession(s, a.session))
+                {
+                    return s; // an older session's snapshot (a lagging publisher)
+                }
                 if (tcp)
                 {
                     if (a.lastSeq >= s.expected - 1)
@@ -732,10 +801,11 @@ public final class FeedClient implements AutoCloseable
                         continue;
                     }
                     retransmitRequests++;
-                    final RetransmitClient.Response r = client.retransmit(s.symbolId, s.expected, target);
-                    if (r.status == RetransmitStatus.TOO_OLD)
+                    final RetransmitClient.Response r = client.retransmit(s.symbolId, s.session, s.expected, target);
+                    if (r.status == RetransmitStatus.TOO_OLD
+                        || (r.status == RetransmitStatus.WRONG_SESSION && r.sessionId > s.session))
                     {
-                        snapshotRecover(s, client);
+                        snapshotRecover(s, client); // gone, or the symbol already rolled to a newer session
                         continue;
                     }
                     if (r.status != RetransmitStatus.OK || r.messages.isEmpty())
@@ -766,6 +836,10 @@ public final class FeedClient implements AutoCloseable
         if (r.status != RetransmitStatus.OK)
         {
             throw new IOException("snapshot of " + s.symbolId + " refused: " + r.status);
+        }
+        if (r.sessionId < s.session)
+        {
+            throw new IOException("snapshot of " + s.symbolId + " is of older session " + r.sessionId);
         }
         for (final byte[] m : r.messages)
         {

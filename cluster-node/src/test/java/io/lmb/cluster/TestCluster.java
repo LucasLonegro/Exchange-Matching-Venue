@@ -73,6 +73,7 @@ final class TestCluster implements AutoCloseable
         c.metricsEnabled = false;
         c.clusterSecret = secret;
         c.snapshotIntervalNs = snapshotIntervalNs;
+        c.logSeedProbeTimeoutNs = TimeUnit.MILLISECONDS.toNanos(300);
         return c;
     }
 
@@ -174,6 +175,18 @@ final class TestCluster implements AutoCloseable
         final UnsafeBuffer b = new UnsafeBuffer(new byte[256]);
         final int len = TestMachine.newOrder(b, clOrdId);
         await("offer of " + clOrdId, timeoutMs, () ->
+        {
+            client.poll();
+            return client.offer(b, 0, len);
+        });
+    }
+
+    /** Offers a DayRollover until accepted. */
+    static void sendDayRollover(final CommandClient client, final int tradingDate, final long timeoutMs)
+    {
+        final UnsafeBuffer b = new UnsafeBuffer(new byte[256]);
+        final int len = TestMachine.dayRollover(b, tradingDate);
+        await("offer of DayRollover " + tradingDate, timeoutMs, () ->
         {
             client.poll();
             return client.offer(b, 0, len);

@@ -111,6 +111,20 @@ class TradeStoreTest
     }
 
     @Test
+    void h2UrlsKeepTheDatabaseOpenUntilTheServiceClosesIt()
+    {
+        // H2's own JVM shutdown hook would close the database before the service's final commit
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:file:/x/db;MODE=PostgreSQL;DB_CLOSE_ON_EXIT=FALSE",
+            io.lmb.posttrade.store.TradeStore.jdbcUrl("jdbc:h2:file:/x/db;MODE=PostgreSQL"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:mem:a;db_close_on_exit=true",
+            io.lmb.posttrade.store.TradeStore.jdbcUrl("jdbc:h2:mem:a;db_close_on_exit=true"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:postgresql://db:5432/lmb",
+            io.lmb.posttrade.store.TradeStore.jdbcUrl("jdbc:postgresql://db:5432/lmb"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:file:/x/db;AUTO_SERVER=TRUE", // H2 refuses both
+            io.lmb.posttrade.store.TradeStore.jdbcUrl("jdbc:h2:file:/x/db;AUTO_SERVER=TRUE"));
+    }
+
+    @Test
     void storesEveryTradeAndBothFillsWithTheirFields()
     {
         venue.cross(0, 10_000, 100);
@@ -231,6 +245,44 @@ class TradeStoreTest
         awaitApplied(r);
         awaitCommitted();
         assertStoreMatchesVenue();
+    }
+
+    @Test
+    void purgedEventsLeaveOneGapRowCommittedWithTheCursorAndTheStoreContinues()
+    {
+        venue.cross(0, 10_000, 10);
+        SinkRunner r = run(store());
+        awaitApplied(r);
+        r.close();
+        runners.remove(r);
+        final long last = venue.venue.eventCount(0);
+
+        venue.cross(0, 10_000, 20); // lost: purged before the store reads it
+        final long first = venue.venue.eventCount(0) + 1;
+        venue.cross(0, 10_000, 30);
+        venue.purgeBefore(0, first);
+        venue.cross(0, 10_000, 40);
+        r = run(store());
+        awaitApplied(r);
+        awaitCommitted();
+        assertEquals(1, r.gaps.get());
+        assertEquals(first - last - 1, r.gapEvents.get());
+        assertEquals(1, query("SELECT COUNT(*) FROM pt_gap WHERE consumer = 'tradestore-0' AND shard_id = 0 AND " +
+            "last_seq = " + last + " AND first_seq = " + first + " AND detected_ts_ns > 0"));
+        assertEquals(1, query("SELECT COUNT(*) FROM pt_gap"));
+        assertEquals(1, metrics.storeGaps.get());
+        assertEquals(0, query("SELECT COUNT(*) FROM pt_trade WHERE shard_id = 0 AND quantity = 20"), "lost trade");
+        assertEquals(1, query("SELECT COUNT(*) FROM pt_trade WHERE shard_id = 0 AND quantity = 30"));
+        assertEquals(1, query("SELECT COUNT(*) FROM pt_trade WHERE shard_id = 0 AND quantity = 40"));
+
+        r.close(); // a restart past the gap does not record it again
+        runners.remove(r);
+        venue.cross(0, 10_000, 50);
+        r = run(store());
+        awaitApplied(r);
+        awaitCommitted();
+        assertEquals(0, r.gaps.get());
+        assertEquals(1, query("SELECT COUNT(*) FROM pt_gap"));
     }
 
     @Test

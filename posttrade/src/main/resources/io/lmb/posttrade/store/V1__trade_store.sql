@@ -50,3 +50,14 @@ CREATE TABLE pt_cursor (
     event_seq  BIGINT      NOT NULL,
     PRIMARY KEY (consumer, shard_id)
 );
+
+-- Events a consumer never saw (no longer retained when it read them): last_seq+1 .. first_seq-1 on the shard.
+-- Inserted in the same transaction as the cursor that moves past them.
+CREATE TABLE pt_gap (
+    consumer        VARCHAR(64) NOT NULL,
+    shard_id        INT         NOT NULL,
+    last_seq        BIGINT      NOT NULL,
+    first_seq       BIGINT      NOT NULL,
+    detected_ts_ns  BIGINT      NOT NULL,
+    PRIMARY KEY (consumer, shard_id, first_seq)
+);

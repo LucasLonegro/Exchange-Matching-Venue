@@ -132,7 +132,7 @@ public final class Reconciler implements Engine.Duty
             target + " " + (all ? "all symbols" : "symbol " + symbolId) + " on shard " + shardId +
                 (effectiveNs > 0 ? " at " + java.time.Instant.ofEpochSecond(0, effectiveNs) : ""),
             effectiveNs, auditId,
-            corr -> Commands.symbolState(corr, all ? Commands.ALL_SYMBOLS : symbolId, target, effectiveNs, 0));
+            corr -> Commands.symbolState(corr, all ? Commands.ALL_SYMBOLS : symbolId, target, effectiveNs, 0, 0));
         c.symbolId = symbolId;
         c.target = target;
         return c;

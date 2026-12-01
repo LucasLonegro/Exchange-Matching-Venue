@@ -12,8 +12,10 @@ import java.math.BigInteger;
  * remainder stays with the shares still open and is removed with the last of them), and realises the difference
  * to the fill's notional. A fill that crosses zero closes the whole position, then opens the rest at its price.
  *
- * <p>Invariant: {@code cash == realisedPnl - costBasis}. So at any mark M,
- * {@code cash + quantity * M == realisedPnl + unrealisedPnl(M)}: cash plus market value is total PnL, to the cent.
+ * <p>Invariant: {@code cash == realisedPnl - costBasis + adjustment}. So at any mark M,
+ * {@code cash + quantity * M == realisedPnl + unrealisedPnl(M) + adjustment}: cash plus market value is total PnL
+ * plus the value booked by adjustments, to the cent. {@code adjustment} is 0 unless the matcher's quantity was adopted
+ * after a gap ({@link #adjust}).
  */
 final class Position
 {
@@ -26,6 +28,8 @@ final class Position
     long realisedPnl;
     /** Cumulative trade settlement: + sell notional, - buy notional. */
     long cash;
+    /** Value of the shares booked by {@link #adjust} (no cash moved): + shares received, - shares removed, at the mark. */
+    long adjustment;
 
     // the current trading day (reset by closeDay)
     long dayOpenQty;
@@ -37,6 +41,10 @@ final class Position
     long daySellNotional;
     long dayRealisedPnl;
     int dayTradeCount;
+    long dayAdjustmentQty;
+    long dayAdjustmentValue;
+    /** Note of the day's statement line: null, or GAP / ADJUSTED / CARRIED (see ledger_schema.sql). */
+    String dayNote;
 
     long lastEventSeq;
     boolean persisted;
@@ -75,7 +83,38 @@ final class Position
             cash = Math.addExact(cash, notional);
         }
         dayTradeCount++;
+        move(buy, price, qty);
+    }
 
+    /**
+     * Adopts {@code newQuantity} (the matcher's, after a gap) at the start of a day: the difference is booked like a
+     * fill at {@code mark} (0 when there is none) without cash, so shares that disappear are closed at the mark and
+     * shares that appear open at it; their value goes to {@link #adjustment}. The day's open moves with it, so the
+     * day's PnL excludes the adjustment. Returns the adjusted quantity (new - old).
+     */
+    long adjust(final long newQuantity, final long mark)
+    {
+        final long delta = Math.subtractExact(newQuantity, quantity);
+        if (delta == 0)
+        {
+            return 0;
+        }
+        final long price = mark == Ledger.NULL_PRICE ? 0 : mark;
+        final long value = Math.multiplyExact(price, delta);
+        move(delta > 0, price, Math.abs(delta));
+        adjustment = Math.addExact(adjustment, value);
+        dayAdjustmentQty = Math.addExact(dayAdjustmentQty, delta);
+        dayAdjustmentValue = Math.addExact(dayAdjustmentValue, value);
+        dayOpenQty = quantity;
+        dayOpenMarketValue = Math.addExact(dayOpenMarketValue, value);
+        dayNote = "ADJUSTED";
+        dirty = true;
+        return delta;
+    }
+
+    /** Quantity, cost basis and realised PnL of {@code qty} shares bought or sold at {@code price} (no cash). */
+    private void move(final boolean buy, final long price, final long qty)
+    {
         long rest = qty;
         if (quantity != 0 && (quantity > 0) != buy)
         {
@@ -122,7 +161,8 @@ final class Position
             Math.subtractExact(marketValue, costBasis), dayRealisedPnl, realisedPnl,
             Math.addExact(Math.subtractExact(daySellNotional, dayBuyNotional),
                 Math.subtractExact(marketValue, dayOpenMarketValue)),
-            Math.subtractExact(daySellNotional, dayBuyNotional), cash, dayTradeCount);
+            Math.subtractExact(daySellNotional, dayBuyNotional), cash, dayTradeCount, dayAdjustmentQty,
+            dayAdjustmentValue, dayNote);
         dayOpenQty = quantity;
         dayOpenMarketValue = marketValue;
         dayBoughtQty = 0;
@@ -131,6 +171,9 @@ final class Position
         daySellNotional = 0;
         dayRealisedPnl = 0;
         dayTradeCount = 0;
+        dayAdjustmentQty = 0;
+        dayAdjustmentValue = 0;
+        dayNote = null;
         dirty = true;
         return d;
     }
@@ -152,7 +195,8 @@ final class Position
         int tradingDate, int firmId, int symbolId, int shardId,
         long openQty, long boughtQty, long soldQty, long closeQty, long buyNotional, long sellNotional,
         long costBasis, long closePrice, String closeSource, long marketValue, long unrealisedPnl,
-        long realisedPnlDay, long realisedPnlTotal, long pnlDay, long cashFlowDay, long cashTotal, int tradeCount)
+        long realisedPnlDay, long realisedPnlTotal, long pnlDay, long cashFlowDay, long cashTotal, int tradeCount,
+        long adjustmentQty, long adjustmentValue, String note)
     {
     }
 }

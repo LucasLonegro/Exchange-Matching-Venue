@@ -65,7 +65,8 @@ class GrpcSubscribeTest
         {
             updates.add(u);
             final int id = u.getSymbolId();
-            final Long prev = lastSeq.get(id);
+            // md_seq 1 starts a new feed session (a day roll): the sequence restarts.
+            final Long prev = u.getMdSeq() == 1 ? null : lastSeq.get(id);
             if (prev != null && u.getMdSeq() < prev && violation == null)
             {
                 violation = "md_seq went back on " + u.getSymbol() + ": " + prev + " -> " + u.getMdSeq();
@@ -238,7 +239,11 @@ class GrpcSubscribeTest
         assertEquals(List.of("VOLATILITY_INTERRUPTION", "VOLATILITY_AUCTION_END", "DAY_ROLLOVER"), causes);
         final List<io.lmb.proto.marketdata.ReferencePrice> refs = u.stream().filter(MarketDataUpdate::hasReference)
             .map(MarketDataUpdate::getReference).toList();
-        assertEquals(4, refs.size(), "listing + auction end + two rollovers");
+        // per roll: the old session's ReferencePriceApplied, then the new session's synthesized one (md_seq 2)
+        assertEquals(6, refs.size(), "listing + auction end + two per rollover");
+        final List<Long> refSeqs = u.stream().filter(MarketDataUpdate::hasReference).map(MarketDataUpdate::getMdSeq).toList();
+        assertEquals(2L, refSeqs.get(3), "synthesized after the first roll's definition: " + refSeqs);
+        assertEquals(2L, refSeqs.get(5), "synthesized after the second roll's definition: " + refSeqs);
         assertEquals(10_000, refs.get(0).getReferencePriceCents());
         assertTrue(refs.get(0).getHasBand());
         for (final io.lmb.proto.marketdata.ReferencePrice r : refs.subList(1, refs.size()))
@@ -249,13 +254,22 @@ class GrpcSubscribeTest
         }
         final List<io.lmb.proto.marketdata.ClosingPrice> closes = u.stream().filter(MarketDataUpdate::hasClose)
             .map(MarketDataUpdate::getClose).toList();
-        assertEquals(2, closes.size());
+        // per roll: the old session's ClosingPrice, then the new session's copy (md_seq 3, previousClose null)
+        assertEquals(4, closes.size());
         assertEquals("LAST_TRADE", closes.get(0).getSource());
         assertTrue(closes.get(0).getHasPrice() && !closes.get(0).getHasPreviousClose());
         assertEquals(0, closes.get(0).getTradingDate());
-        assertEquals("PREVIOUS_CLOSE", closes.get(1).getSource());
-        assertEquals(VenueDriver.VOL_PRICE, closes.get(1).getPreviousCloseCents());
-        assertEquals(DayCycleMdTest.DAY1, closes.get(1).getTradingDate());
+        assertEquals(closes.get(0), closes.get(1));
+        assertEquals("PREVIOUS_CLOSE", closes.get(2).getSource());
+        assertEquals(VenueDriver.VOL_PRICE, closes.get(2).getPreviousCloseCents());
+        assertEquals(DayCycleMdTest.DAY1, closes.get(2).getTradingDate());
+        assertEquals("PREVIOUS_CLOSE", closes.get(3).getSource());
+        assertEquals(VenueDriver.VOL_PRICE, closes.get(3).getPriceCents());
+        assertFalse(closes.get(3).getHasPreviousClose());
+        assertEquals(DayCycleMdTest.DAY1, closes.get(3).getTradingDate());
+        final List<Long> closeSeqs = u.stream().filter(MarketDataUpdate::hasClose).map(MarketDataUpdate::getMdSeq).toList();
+        assertEquals(3L, closeSeqs.get(1), "carried after the first roll's reference: " + closeSeqs);
+        assertEquals(3L, closeSeqs.get(3), "carried after the second roll's reference: " + closeSeqs);
         // the first close comes before the reference price it sets
         int firstClose = -1;
         int lastReference = -1;
@@ -276,9 +290,10 @@ class GrpcSubscribeTest
             assertEquals(finalSeq, su.getMdSeq());
             final io.lmb.proto.marketdata.BookSnapshot s = su.getSnapshot();
             assertEquals("PRE_OPEN", s.getState());
-            assertEquals("DAY_ROLLOVER", s.getStateCause());
-            assertEquals(refs.get(3), s.getReference());
-            assertEquals(closes.get(1), s.getLastClose());
+            // The new session starts with the carried close but without the roll's cause (previous session).
+            assertEquals("", s.getStateCause());
+            assertEquals(refs.get(5), s.getReference());
+            assertEquals(closes.get(3), s.getLastClose());
         }
         assertNull(late.error);
     }
@@ -392,5 +407,66 @@ class GrpcSubscribeTest
             MarketDataGrpc.newBlockingStub(ch).subscribe(SubscribeRequest.newBuilder().setDepth(1_000_000).build()).hasNext());
         assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode());
         assertFalse(p.metrics().grpcSubscribers.get() > 0);
+    }
+
+    private static void awaitAtEnd(final MarketDataPublisher p, final VenueDriver v)
+    {
+        TestSupport.await("publisher at the end of every stream", 10_000, () ->
+        {
+            for (int s = 0; s < v.venue.shardCount(); s++)
+            {
+                if (p.engine().builder().lastEventSeq(s) != v.venue.eventCount(s))
+                {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    @Test
+    void aPublisherStartedColdAfterARollServesTheSameSnapshotsAsALongRunningOne() throws Exception
+    {
+        final VenueDriver v = TestSupport.venueWithSymbols(2);
+        final MarketDataPublisher warm = publisher(v, 100_000);
+        CheckpointRestartTest.activity(v, 81, 5);
+        v.volatilityThenRollovers(0, DayCycleMdTest.VOL, DayCycleMdTest.DAY1);
+        v.state(0, 1, io.lmb.sbe.SymbolState.CONTINUOUS);
+        v.state(0, 2, io.lmb.sbe.SymbolState.CONTINUOUS);
+        CheckpointRestartTest.activity(v, 82, 5);
+        awaitAtEnd(warm, v);
+        final MarketDataPublisher cold = publisher(v, 100_000);
+        awaitAtEnd(cold, v);
+        final int symbols = warm.engine().builder().sortedSymbolIds().size();
+        final Client w = new Client(0);
+        final Client c = new Client(0);
+        stub(warm, 0).subscribe(SubscribeRequest.newBuilder().build(), w);
+        stub(cold, 0).subscribe(SubscribeRequest.newBuilder().build(), c);
+        TestSupport.await("snapshots", 5_000,
+            () -> w.count(MarketDataUpdate::hasSnapshot) == symbols && c.count(MarketDataUpdate::hasSnapshot) == symbols);
+        final Map<Integer, MarketDataUpdate> ws = new HashMap<>();
+        final Map<Integer, MarketDataUpdate> cs = new HashMap<>();
+        synchronized (w)
+        {
+            w.updates.stream().filter(MarketDataUpdate::hasSnapshot).forEach(u -> ws.put(u.getSymbolId(), u));
+        }
+        synchronized (c)
+        {
+            c.updates.stream().filter(MarketDataUpdate::hasSnapshot).forEach(u -> cs.put(u.getSymbolId(), u));
+        }
+        assertEquals(ws, cs);
+        assertTrue(ws.get(1).getSnapshot().getBidsCount() + ws.get(1).getSnapshot().getAsksCount() > 0, "a book after the roll");
+        // both carry yesterday's close from the header
+        final io.lmb.proto.marketdata.ClosingPrice close = cs.get(DayCycleMdTest.VOL).getSnapshot().getLastClose();
+        assertEquals("PREVIOUS_CLOSE", close.getSource());
+        assertEquals(VenueDriver.VOL_PRICE, close.getPriceCents());
+        assertEquals(DayCycleMdTest.DAY1, close.getTradingDate());
+        assertFalse(close.getHasPreviousClose());
+        for (final int id : new int[] {1, 2}) // shard 0's other symbols (shard 1 never rolled)
+        {
+            assertTrue(cs.get(id).getSnapshot().hasLastClose(), "close of " + id);
+        }
+        assertNull(w.error);
+        assertNull(c.error);
     }
 }

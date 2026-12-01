@@ -144,6 +144,11 @@ public final class Engine
         return db;
     }
 
+    public Metrics metrics()
+    {
+        return metrics;
+    }
+
     public Clock clock()
     {
         return clock;
@@ -467,7 +472,7 @@ public final class Engine
                 sh.connected = connected;
                 sh.cursorDirty = true;
             }
-            metrics.shard(sh.shardId, connected, sh.eventSeq);
+            metrics.shard(sh.shardId, connected, sh.eventSeq, sh.tradingDate);
         }
     }
 
@@ -490,6 +495,19 @@ public final class Engine
         {
             final EventStreamClient stream = sh.stream;
             final int n = stream.poll((buffer, offset, length) -> onEvent(sh, buffer, offset), POLL_LIMIT);
+            if (n == 0 && stream.isTooOld())
+            {
+                // The events after our cursor were purged on every member (this instance was away longer than
+                // the retention). Nothing can recover them: continue from the earliest retained event. Symbol
+                // definitions come back with the next day-start header; commands whose outcome was in the gap
+                // resolve through the tracker's timeouts.
+                LOG.warn("shard {}: events after {} are no longer retained (first retained {}); reopening at the "
+                    + "earliest retained event", sh.shardId, sh.eventSeq, stream.firstRetainedSeq());
+                metrics.streamTooOld(sh.shardId);
+                closeQuietly(stream);
+                sh.stream = venue.eventStream(sh.shardId, VenueClients.EARLIEST);
+                continue;
+            }
             final boolean caughtUp = n < POLL_LIMIT && stream.isConnected();
             if (caughtUp != sh.caughtUp)
             {
@@ -596,6 +614,14 @@ public final class Engine
                         && reason == RejectReason.INVALID_STATE_TRANSITION && levelSatisfied(c))
                     {
                         tracker.resolve(c, Status.CONFIRMED, "already in target state");
+                    }
+                    else if (reason == RejectReason.EXPIRED_TRANSITION)
+                    {
+                        // a timer command that did not apply (fired after its latestTimeNs, or cancelled by a day
+                        // roll): like a lost timer, enforcement brings the symbols to the calendar's target
+                        metrics.commandRejected();
+                        LOG.warn("shard {} did not apply {}: its timer fired too late or a day roll cancelled it", sh.shardId, c);
+                        tracker.resolve(c, Status.EXPIRED, String.valueOf(reason));
                     }
                     else
                     {
@@ -778,6 +804,13 @@ public final class Engine
             }
             if (c.status == Status.PENDING)
             {
+                if (c.effectiveNs > 0 && nowEpochNs >= c.effectiveNs)
+                {
+                    // never sent (shard unreachable, or inherited unsent by a new leader) and now due: a late timer
+                    // would fire at once and could land after a day roll; enforcement takes over instead
+                    tracker.resolve(c, Status.EXPIRED, "effective time passed before it was sent");
+                    continue;
+                }
                 offer(c);
                 continue;
             }

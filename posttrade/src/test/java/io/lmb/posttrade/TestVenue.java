@@ -8,6 +8,7 @@ import io.lmb.api.VenueClients;
 import io.lmb.common.Events;
 import io.lmb.sbe.BooleanType;
 import io.lmb.sbe.CancelOrderEncoder;
+import io.lmb.sbe.DayRolloverEncoder;
 import io.lmb.sbe.MessageHeaderEncoder;
 import io.lmb.sbe.NewOrderEncoder;
 import io.lmb.sbe.OrdType;
@@ -120,6 +121,36 @@ public final class TestVenue implements VenueClients
         order(shard, 100, Side.BUY, price, qty);
     }
 
+    /** DayRollover to {@code tradingDate} (yyyymmdd): expirations, closing records, then the day-start header. */
+    public void roll(final int shard, final int tradingDate)
+    {
+        final DayRolloverEncoder e = new DayRolloverEncoder().wrapAndApplyHeader(buf, 0, hdr);
+        e.correlationId(nextCorrelationId++).tradingDate(tradingDate);
+        send(shard, MessageHeaderEncoder.ENCODED_LENGTH + e.encodedLength());
+    }
+
+    /** Moves the symbol to CONTINUOUS now (after a roll every symbol is PRE_OPEN and orders are rejected). */
+    public void open(final int shard, final int symbolId)
+    {
+        final io.lmb.sbe.SymbolStateCommandEncoder e =
+            new io.lmb.sbe.SymbolStateCommandEncoder().wrapAndApplyHeader(buf, 0, hdr);
+        e.correlationId(nextCorrelationId++).effectiveTimeNs(0).symbolId(symbolId).reasonCode(0)
+            .targetState(SymbolState.CONTINUOUS);
+        send(shard, MessageHeaderEncoder.ENCODED_LENGTH + e.encodedLength());
+    }
+
+    /** Simulated retention: events before {@code firstRetainedSeq} are purged (readers there report isTooOld). */
+    public void purgeBefore(final int shard, final long firstRetainedSeq)
+    {
+        venue.purgeBefore(shard, firstRetainedSeq);
+    }
+
+    /** eventSeq of the shard's latest DayRolled (0 if it never rolled). */
+    public long dayStart(final int shard)
+    {
+        return venue.dayStart(shard);
+    }
+
     /** Number of events of the template emitted so far by the shard. */
     public long count(final int shard, final int templateId)
     {
@@ -170,7 +201,7 @@ public final class TestVenue implements VenueClients
     public EventStreamClient eventStream(final int shardId, final long fromEventSeq)
     {
         final EventStreamClient inner = venue.eventStream(shardId,
-            fromEventSeq == LATEST ? LATEST : Math.max(0, fromEventSeq - rewind));
+            fromEventSeq < 0 ? fromEventSeq : Math.max(0, fromEventSeq - rewind));
         return new EventStreamClient()
         {
             public int shardId()
@@ -192,6 +223,16 @@ public final class TestVenue implements VenueClients
             public long lastEventSeq()
             {
                 return inner.lastEventSeq();
+            }
+
+            public boolean isTooOld()
+            {
+                return inner.isTooOld();
+            }
+
+            public long firstRetainedSeq()
+            {
+                return inner.firstRetainedSeq();
             }
 
             public boolean isConnected()

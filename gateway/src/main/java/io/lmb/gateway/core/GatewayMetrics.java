@@ -26,6 +26,10 @@ public final class GatewayMetrics
     private final CounterDataPoint cancelOnDisconnect;
     private final CounterDataPoint resendsAnsweredFromCache;
     private final GaugeDataPoint codPending;
+    private final CounterDataPoint streamTooOld;
+    private final CounterDataPoint resumeClamped;
+    private final CounterDataPoint dayRolls;
+    private final GaugeDataPoint orderCacheKeys;
     private final CounterDataPoint authFailures;
     private final CounterDataPoint accessRevocations;
     private final GaugeDataPoint sessionsConnected;
@@ -81,6 +85,15 @@ public final class GatewayMetrics
             .register(registry);
         resendsAnsweredFromCache = Counter.builder().name("lmb_gateway_resends_from_cache_total")
             .help("Possible resends whose outcome was already known and not resubmitted").register(registry);
+        streamTooOld = Counter.builder().name("lmb_gateway_stream_too_old_total")
+            .help("Live event stream readers reopened at the day start because their position was no longer retained")
+            .register(registry);
+        resumeClamped = Counter.builder().name("lmb_gateway_resume_clamped_total")
+            .help("Resume or catch-up cursors moved to the first retained event (older events purged)").register(registry);
+        dayRolls = Counter.builder().name("lmb_gateway_day_rolls_total")
+            .help("DayRolled events seen on the live streams (per-day state dropped)").register(registry);
+        orderCacheKeys = Gauge.builder().name("lmb_gateway_order_cache_keys")
+            .help("Keys in the order cache (current trading day only)").register(registry);
         sessionsConnected = Gauge.builder().name("lmb_gateway_sessions_connected")
             .help("Logged-on sessions").register(registry);
         catchupStreams = Gauge.builder().name("lmb_gateway_catchup_streams")
@@ -159,6 +172,41 @@ public final class GatewayMetrics
         return (long)cancelOnDisconnect.get();
     }
 
+    void streamTooOld()
+    {
+        streamTooOld.inc();
+    }
+
+    public long streamTooOldCount()
+    {
+        return (long)streamTooOld.get();
+    }
+
+    void resumeClamped()
+    {
+        resumeClamped.inc();
+    }
+
+    public long resumeClampedCount()
+    {
+        return (long)resumeClamped.get();
+    }
+
+    void dayRolled()
+    {
+        dayRolls.inc();
+    }
+
+    void orderCacheKeys(final int n)
+    {
+        orderCacheKeys.set(n);
+    }
+
+    public long orderCacheKeysNow()
+    {
+        return (long)orderCacheKeys.get();
+    }
+
     void codPending(final int n)
     {
         codPending.set(n);
@@ -218,6 +266,11 @@ public final class GatewayMetrics
     void catchups(final int n)
     {
         catchupStreams.set(n);
+    }
+
+    public long sessionsConnectedNow()
+    {
+        return (long)sessionsConnected.get();
     }
 
     public long catchupStreamsNow()

@@ -19,6 +19,8 @@ import org.agrona.ErrorHandler;
 import org.agrona.concurrent.Agent;
 import org.agrona.concurrent.AgentRunner;
 import org.agrona.concurrent.CompositeAgent;
+import io.aeron.exceptions.AeronEvent;
+import io.aeron.exceptions.AeronException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -27,7 +29,9 @@ import java.io.File;
 /**
  * One member of a shard's Aeron Cluster, fully assembled in this JVM: media driver (embedded unless
  * configured otherwise), Archive, ConsensusModule, ClusteredServiceContainer hosting a
- * {@link ShardClusteredService}, the event stream server and the periodic snapshot trigger.
+ * {@link ShardClusteredService}, the event stream server, the periodic and day-roll snapshot triggers and the
+ * Raft log purger. Before the consensus module starts, {@link LogSeeder} re-seeds a member whose log ends
+ * before the peers' (purged) logs begin.
  */
 public final class ClusterNode implements AutoCloseable
 {
@@ -45,6 +49,11 @@ public final class ClusterNode implements AutoCloseable
     private EventStreamServer server;
     private AgentRunner serverRunner;
     private ConsensusModule.Context cmCtx;
+    private DayRollSnapshotTrigger dayRollTrigger;
+    private LogPurger purger;
+    private volatile boolean reseeded;
+    private Thread behindWatchdog;
+    private volatile boolean logBehindPeers;
     private volatile boolean closed;
 
     private ClusterNode(final NodeConfig config)
@@ -83,7 +92,7 @@ public final class ClusterNode implements AutoCloseable
         }
         final String host = config.host();
         final String name = "shard-" + config.shardId + "-member-" + config.memberId;
-        final ErrorHandler errorHandler = t -> LOG.error("{}: Aeron error", name, t);
+        final ErrorHandler errorHandler = aeronErrorHandler(LOG, name);
 
         final String aeronDir;
         if (config.embeddedDriver)
@@ -140,6 +149,8 @@ public final class ClusterNode implements AutoCloseable
             .controlRequestStreamId(archiveCtx.localControlStreamId())
             .controlResponseChannel(localControl);
 
+        reseeded = LogSeeder.seedIfBehind(config, aeronDir, localArchive, clusterDir, () -> closed);
+
         final String snapshotChannel = "aeron:ipc?alias=snapshot|term-length=" + config.snapshotTermLength;
         cmCtx = new ConsensusModule.Context()
             .aeronDirectoryName(aeronDir)
@@ -176,6 +187,7 @@ public final class ClusterNode implements AutoCloseable
         store = new EventStore(aeron, localArchive.clone().aeron(aeron).ownsAeronClient(false), eventsDir.toPath(),
             config.eventsTermLength, config.eventIndexInterval, index, Idle.of(config.idleStrategy), config.eventRetention);
         service = new ShardClusteredService(machine, store, index, config.memberId);
+        service.daySnapshotFile(new File(memberDir, DaySnapshots.FILE_NAME));
 
         container = ClusteredServiceContainer.launch(new ClusteredServiceContainer.Context()
             .aeronDirectoryName(aeronDir)
@@ -188,12 +200,76 @@ public final class ClusterNode implements AutoCloseable
             .errorHandler(errorHandler));
 
         server = new EventStreamServer(aeron, localArchive.clone().aeron(aeron).ownsAeronClient(false), index, config);
-        final Agent agent = config.snapshotIntervalNs > 0 ?
-            new CompositeAgent(server, new SnapshotTrigger(config.snapshotIntervalNs)) : server;
+        final java.util.List<Agent> agents = new java.util.ArrayList<>();
+        agents.add(server);
+        if (config.snapshotIntervalNs > 0)
+        {
+            agents.add(new SnapshotTrigger(config.snapshotIntervalNs));
+        }
+        if (config.snapshotOnDayRoll)
+        {
+            dayRollTrigger = new DayRollSnapshotTrigger(this, clusterDir, config.daySnapshotTimeoutNs);
+            agents.add(dayRollTrigger);
+        }
+        purger = new LogPurger(config.logRetainDays, memberDir, localArchive.clone().aeron(aeron).ownsAeronClient(false),
+            service, config.logPurgeIntervalNs);
+        agents.add(purger);
+        final Agent agent = new CompositeAgent(agents);
         serverRunner = new AgentRunner(Idle.of(config.idleStrategy), errorHandler, null, agent);
         AgentRunner.startOnThread(serverRunner);
+        if (config.logBehindCheckNs > 0 && config.topology.membersPerShard() > 1)
+        {
+            behindWatchdog = new Thread(() -> watchBehind(aeronDir, localArchive, clusterDir), "lmb-log-behind-" + name);
+            behindWatchdog.setDaemon(true);
+            behindWatchdog.start();
+        }
         LOG.info("{} started: members={} dir={} aeronDir={} embeddedDriver={}", name,
             config.topology.membersPerShard(), memberDir, aeronDir, config.embeddedDriver);
+    }
+
+    /**
+     * A member that is running while the peers purge past its log end (partitioned for days, or started while no
+     * peer answered the start-up probe) can never catch up and the start-up re-seed does not run again. When its
+     * commit position stands still across a check, it compares its log end with the peers' log start; two
+     * checks in a row behind raise {@link #logBehindPeers()} and call {@code config.onLogBehindPeers}.
+     */
+    private void watchBehind(final String aeronDir, final AeronArchive.Context localArchive, final File clusterDir)
+    {
+        long lastCommit = Long.MIN_VALUE;
+        int strikes = 0;
+        while (!closed)
+        {
+            try
+            {
+                Thread.sleep(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(config.logBehindCheckNs));
+                final long commit = commitPosition();
+                if (role() == Cluster.Role.LEADER || commit != lastCommit)
+                {
+                    lastCommit = commit;
+                    strikes = 0;
+                    continue;
+                }
+                strikes = LogSeeder.behindPeers(config, aeronDir, localArchive, clusterDir, () -> closed) ? strikes + 1 : 0;
+                if (strikes >= 2 && !closed)
+                {
+                    logBehindPeers = true;
+                    final Runnable handler = config.onLogBehindPeers;
+                    if (handler != null)
+                    {
+                        handler.run();
+                    }
+                    return;
+                }
+            }
+            catch (final InterruptedException e)
+            {
+                return;
+            }
+            catch (final RuntimeException e)
+            {
+                LOG.debug("log-behind check failed: {}", e.toString());
+            }
+        }
     }
 
     /** Leader-only periodic snapshot through the cluster control toggle. */
@@ -235,6 +311,33 @@ public final class ClusterNode implements AutoCloseable
     public NodeConfig config()
     {
         return config;
+    }
+
+    /**
+     * Aeron's error handler: warnings (an {@link AeronException} of category WARN, such as an {@link AeronEvent} or
+     * {@code ArchiveEvent} "controlSessionId=... terminated" when an archive client went away) at WARN, the rest
+     * (errors and fatal) at ERROR with the stack trace.
+     */
+    static ErrorHandler aeronErrorHandler(final Logger log, final String name)
+    {
+        return t ->
+        {
+            if (t instanceof AeronException e && e.category() == AeronException.Category.WARN)
+            {
+                if (t instanceof AeronEvent)
+                {
+                    log.warn("{}: Aeron warning: {}", name, t.toString()); // an event: no stack trace
+                }
+                else
+                {
+                    log.warn("{}: Aeron warning", name, t);
+                }
+            }
+            else
+            {
+                log.error("{}: Aeron error", name, t);
+            }
+        };
     }
 
     public EventIndex eventIndex()
@@ -298,6 +401,52 @@ public final class ClusterNode implements AutoCloseable
         return !closed && ClusterControl.ToggleState.SNAPSHOT.toggle(cmCtx.controlToggleCounter());
     }
 
+    /** True if this start re-seeded the member from the cluster's latest snapshot ({@link LogSeeder}). */
+    public boolean reseeded()
+    {
+        return reseeded;
+    }
+
+    /** True once the watchdog found this running member's log ending before the peers' (purged) logs start. */
+    public boolean logBehindPeers()
+    {
+        return logBehindPeers;
+    }
+
+    /** Lowest Raft log position still recorded on this member; -1 before the purger's first pass. */
+    public long logStartPosition()
+    {
+        return purger == null ? -1 : purger.logStartPosition();
+    }
+
+    /** Position of the day snapshot the log is retained from; -1 if nothing is purged yet. */
+    public long logKeepPosition()
+    {
+        return purger == null ? -1 : purger.keepPosition();
+    }
+
+    public long logBytesPurged()
+    {
+        return purger == null ? 0 : purger.bytesPurged();
+    }
+
+    public long logPurgeFailures()
+    {
+        return purger == null ? 0 : purger.purgeFailures();
+    }
+
+    /** Day-roll snapshot requests made by this member as leader since start. */
+    public long daySnapshotRequests()
+    {
+        return dayRollTrigger == null ? 0 : dayRollTrigger.requests();
+    }
+
+    /** Day-roll snapshot requests that were not recorded in time (re-requested). */
+    public long daySnapshotFailures()
+    {
+        return dayRollTrigger == null ? 0 : dayRollTrigger.failures();
+    }
+
     public boolean isClosed()
     {
         return closed;
@@ -311,6 +460,10 @@ public final class ClusterNode implements AutoCloseable
             return;
         }
         closed = true;
+        if (behindWatchdog != null)
+        {
+            behindWatchdog.interrupt();
+        }
         CloseHelper.quietClose(serverRunner);
         CloseHelper.quietClose(container);
         if (store != null)

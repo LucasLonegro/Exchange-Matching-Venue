@@ -66,6 +66,8 @@ public final class Scheduler implements Engine.Duty
                 continue;
             }
             final SymbolState target = target(engine, sh);
+            // a shard on an old trading date is only ever halted until its roll: nothing opens a stale day
+            final boolean stale = !cfg.autoOpen && calendar != null && calendar.stale(engine, sh);
             for (final Store.SymbolRow r : engine.ref().symbols())
             {
                 if (r.shardId() != s || !r.active())
@@ -83,7 +85,7 @@ public final class Scheduler implements Engine.Duty
                     continue;
                 }
                 final SymbolState hop = SymbolStates.desiredHop(obs.state, obs.volatilityAuction, target, r.operatorState());
-                if (hop == null)
+                if (hop == null || stale && hop != SymbolState.HALTED)
                 {
                     continue;
                 }

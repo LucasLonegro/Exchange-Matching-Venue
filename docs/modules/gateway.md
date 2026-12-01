@@ -79,7 +79,18 @@ enums, `io.lmb.fix.FixDictionaryImpl`). Venue tags: 20001 `LmbShardID`, 20002 `L
 - **Resume.** `Logon.resume_from` cursors: for each listed shard every report for the session after that
   `event_seq` is replayed from the shard's event stream; reports that existed before the logon carry
   `poss_dup=true`, later ones do not. Unlisted shards start at the live edge. Report identity is
-  `(shard_id, event_seq)`.
+  `(shard_id, event_seq)`. A cursor older than the shard's retained stream is clamped to the first retained
+  event: the client gets `SessionReject(INVALID_FIELD, "... no longer retained; replaying from event N; query
+  your orders")` (FIX: BusinessMessageReject) and the replay continues from there
+  (`lmb_gateway_resume_clamped_total`). A retained cursor from before the day start is replayed in full.
+- **Day start.** Live readers start at the shard's day start (`stream.start=DAY_START`, docs/modules/cluster.md
+  5.3): the day-start header, then today's events. Every order is a DAY order, so the order cache rebuilt from
+  there is complete, and start-up cost is one day of events whatever the stream's age. At each `DayRolled` the
+  shard's order cache entries are dropped (yesterday's clOrdIds may be reused); sessions, symbols and in-flight
+  commands are kept. A live reader whose position is no longer retained (`isTooOld`, the gateway was cut off
+  longer than retention) reopens at the day start, drops that shard's cache, logs once
+  (`lmb_gateway_stream_too_old_total`) and the gateway is not ready (new logons get UNAVAILABLE) until it has
+  caught up again.
 - Reports are taken only from the event streams, filtered by `sessionId`, so a session that moves to
   another gateway still gets its reports (including fills of orders entered elsewhere).
 - `MassCancel`: empty symbol = scope FIRM to every shard; a symbol = FIRM_SYMBOL to its shard. One
@@ -220,7 +231,7 @@ price. Every key below is read through `Topology`
 | `lmb.gateway.inflight.timeoutMs` | 1000 | resubmit (possResend) after this |
 | `lmb.gateway.inflight.maxAttempts` | 10 | then abandon and tell the client |
 | `lmb.gateway.sendTimeoutMs` | 500 | queued but not offered this long: `UNAVAILABLE` |
-| `lmb.gateway.stream.fromStart` | true | live readers start at eventSeq 0 (rebuilds the order cache) |
+| `lmb.gateway.stream.start` | DAY_START | where live readers start: DAY_START (rebuilds today's order cache), EARLIEST or LATEST |
 | `lmb.gateway.bootstrapTimeoutMs` | 30000 | accept logons even if not caught up |
 | `lmb.gateway.orderCache.max` | 1000000 | keys kept for GetOrder / resend detection |
 | `lmb.gateway.query.requireApiKey` | true | |
@@ -252,7 +263,9 @@ command), `lmb_gateway_cancel_on_disconnect_pending` (sessions inside their wind
 `lmb_gateway_resends_from_cache_total`, `lmb_gateway_auth_failures_total` (logons and queries refused),
 `lmb_gateway_access_revocations_total` (sessions ended by a newer snapshot),
 `lmb_gateway_access_directory_version`, `lmb_gateway_access_directory_age_seconds` (since the last
-successful poll; alert `LmbAccessDirectoryStale`), `lmb_gateway_access_poll_failures_total`.
+successful poll; alert `LmbAccessDirectoryStale`), `lmb_gateway_access_poll_failures_total`,
+`lmb_gateway_day_rolls_total`, `lmb_gateway_order_cache_keys`, `lmb_gateway_stream_too_old_total`,
+`lmb_gateway_resume_clamped_total`.
 
 ## Running
 
@@ -262,8 +275,8 @@ successful poll; alert `LmbAccessDirectoryStale`), `lmb_gateway_access_poll_fail
 (cancel-on-disconnect applies), flushes, then stops.
 
 Tests: `./mvnw -q -pl fix-codecs,gateway test`. They use testkit's `InMemoryVenue` with a scripted
-state machine (`ScriptedShard`), real gRPC channels on 33000-33499 and an Artio initiator against the
-gateway's FIX acceptor on 33500-33699; data under `gateway/target/test-data`.
+state machine (`ScriptedShard`), real gRPC channels on 23000-23499 and an Artio initiator against the
+gateway's FIX acceptor on 23500-23699; data under `gateway/target/test-data`.
 
 ## Known gaps
 
@@ -281,8 +294,10 @@ gateway's FIX acceptor on 33500-33699; data under `gateway/target/test-data`.
   with ResetSeqNumFlag or matching numbers.
 - `MassCancelAck` is only produced by the gateway that fanned the request out; a session that moved to
   another gateway gets the individual CANCELED reports but not the acks.
-- Bootstrap "caught up" is a heuristic (a live-reader poll returning less than its limit); with
-  `stream.fromStart=true` startup cost grows with the day's event count.
+- Bootstrap "caught up" is a heuristic (a live-reader poll returning less than its limit, after the reader
+  resolved its day start); start-up cost grows with the current day's event count.
+- A lagging member may resolve DAY_START to the previous day start: the gateway then replays one more day
+  (correct, slower).
 - The gRPC/protobuf path allocates per message (protobuf objects, a task lambda per inbound message,
   byte copies for the order cache); the core's lanes allocate one `InFlight` per command. Not tuned for
   allocation-free operation.
@@ -294,6 +309,8 @@ gateway's FIX acceptor on 33500-33699; data under `gateway/target/test-data`.
 - FIX tests cover logon success/refusal, order, fill, cancel, cancel reject, business rejects, mass cancel
   and cancel-on-disconnect types 1 and 2 with a window (`fixCancelOnDisconnectTypesAndWindow`); FIX resume
   (`LmbResumeFrom`) is not covered. Tearing down the Artio engines in the FIX test takes about 10 s each.
+- Day start: `GatewayDayStartTest` (started after several rolls with old days purged: ready, today's orders
+  only; cache emptied at a roll; TOO_OLD reopen; resume from before the retained range).
 - Symbols: `GatewaySymbolsTest` (not ready without a symbol snapshot, a new snapshot applied live), `LiveSymbolsTest`.
 - Access: `GatewayAccessTest` (scopes, cancel-only keys, revocation, tiers, the cancel-on-disconnect window
   and its cap) and `GatewayTlsTest` (TLS and mTLS with throwaway openssl certificates; skipped without

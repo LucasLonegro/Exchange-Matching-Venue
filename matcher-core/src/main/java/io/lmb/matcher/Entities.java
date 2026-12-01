@@ -63,10 +63,12 @@ final class PendingTransition
     final int reasonCode;
     final byte targetState;
     final long effectiveTimeNs;
+    /** Latest cluster time at which it may still apply (0 = no limit). */
+    final long latestTimeNs;
 
     PendingTransition(
         final long timerId, final long correlationId, final long symbolId, final int reasonCode,
-        final byte targetState, final long effectiveTimeNs)
+        final byte targetState, final long effectiveTimeNs, final long latestTimeNs)
     {
         this.timerId = timerId;
         this.correlationId = correlationId;
@@ -74,5 +76,6 @@ final class PendingTransition
         this.reasonCode = reasonCode;
         this.targetState = targetState;
         this.effectiveTimeNs = effectiveTimeNs;
+        this.latestTimeNs = latestTimeNs;
     }
 }

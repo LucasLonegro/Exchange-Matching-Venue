@@ -28,6 +28,15 @@ public final class PublisherMetrics
     public final AtomicLong retransmitTooOld = new AtomicLong();
     public final AtomicLong retransmitUnknown = new AtomicLong();
     public final AtomicLong retransmitInvalid = new AtomicLong();
+    public final AtomicLong retransmitWrongSession = new AtomicLong();
+    /** Feed sessions started (a shard's DayRolled reset its symbols). */
+    public final AtomicLong sessionsStarted = new AtomicLong();
+    /** Shard readers reopened at the day start because their position was no longer retained. */
+    public final AtomicLong streamTooOld = new AtomicLong();
+    /** Checkpoints (or shards of one) discarded at start: older day, ahead of the stream, unreadable. */
+    public final AtomicLong checkpointsDiscarded = new AtomicLong();
+    /** Shards whose day start could not be read (DayRolled purged, mid-day start): silent until their next roll. */
+    public final AtomicLong shardsWaitingForRoll = new AtomicLong();
     public final AtomicLong retransmitMessages = new AtomicLong();
     public final AtomicLong retransmitRejectedConnections = new AtomicLong();
     public final AtomicLong grpcSubscribers = new AtomicLong();
@@ -42,6 +51,7 @@ public final class PublisherMetrics
 
     private volatile LongSupplier symbolCount = () -> 0;
     private volatile java.util.function.IntToLongFunction lastEventSeq = shard -> 0;
+    private volatile java.util.function.IntToLongFunction sessionOf = shard -> 0;
     private volatile int shardCount;
 
     void bindEngine(final LongSupplier symbolCount, final java.util.function.IntToLongFunction lastEventSeq, final int shards)
@@ -49,6 +59,11 @@ public final class PublisherMetrics
         this.symbolCount = symbolCount;
         this.lastEventSeq = lastEventSeq;
         this.shardCount = shards;
+    }
+
+    void bindSessions(final java.util.function.IntToLongFunction sessionOf)
+    {
+        this.sessionOf = sessionOf;
     }
 
     public void register(final PrometheusRegistry registry)
@@ -75,6 +90,7 @@ public final class PublisherMetrics
                 cb.call(retransmitTooOld.get(), "TOO_OLD");
                 cb.call(retransmitUnknown.get(), "UNKNOWN_SYMBOL");
                 cb.call(retransmitInvalid.get(), "INVALID_RANGE");
+                cb.call(retransmitWrongSession.get(), "WRONG_SESSION");
             }).register(registry);
         counter(registry, "lmb_marketdata_retransmit_messages", "Messages served by retransmission", retransmitMessages);
         counter(registry, "lmb_marketdata_retransmit_rejected_connections", "Connections refused (limit)", retransmitRejectedConnections);
@@ -84,6 +100,22 @@ public final class PublisherMetrics
         counter(registry, "lmb_marketdata_grpc_updates", "gRPC updates sent", grpcUpdates);
         counter(registry, "lmb_marketdata_grpc_backpressure_spins", "Publisher waits on a full gRPC hand-off ring", grpcBackpressureSpins);
         gauge(registry, "lmb_marketdata_symbols", "Symbols known", () -> symbolCount.getAsLong());
+        counter(registry, "lmb_marketdata_sessions_started", "Feed sessions started at a shard's day roll", sessionsStarted);
+        counter(registry, "lmb_marketdata_stream_too_old", "Shard streams reopened at the day start (position purged)",
+            streamTooOld);
+        counter(registry, "lmb_marketdata_checkpoints_discarded",
+            "Checkpoints or shard checkpoints discarded at start (older day, ahead of the stream, unreadable)", checkpointsDiscarded);
+        gauge(registry, "lmb_marketdata_shards_waiting_for_roll",
+            "Shards whose day start was unreadable: their symbols are silent until the next roll", shardsWaitingForRoll::get);
+        GaugeWithCallback.builder().name("lmb_marketdata_session_id").help("Feed session (trading date) per shard")
+            .labelNames("shard")
+            .callback(cb ->
+            {
+                for (int s = 0; s < shardCount; s++)
+                {
+                    cb.call(sessionOf.applyAsLong(s), Integer.toString(s));
+                }
+            }).register(registry);
         GaugeWithCallback.builder().name("lmb_marketdata_last_event_seq").help("Last eventSeq consumed per shard")
             .labelNames("shard")
             .callback(cb ->

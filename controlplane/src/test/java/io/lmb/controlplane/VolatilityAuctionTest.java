@@ -53,7 +53,7 @@ class VolatilityAuctionTest
 
     private ControlPlane open(final boolean scheduler) throws Exception
     {
-        final ControlPlaneConfig cfg = TestSupport.config(url, data, "a");
+        final ControlPlaneConfig cfg = TestSupport.newYork(TestSupport.config(url, data, "a"));
         cfg.schedulerEnabled = scheduler;
         cfg.enforce = scheduler;
         cfg.schedulerLeadMs = 60_000;

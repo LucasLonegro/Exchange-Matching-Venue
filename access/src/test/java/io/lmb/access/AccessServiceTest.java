@@ -59,6 +59,20 @@ class AccessServiceTest
     }
 
     @Test
+    void h2UrlsKeepTheDatabaseOpenUntilTheServiceClosesIt()
+    {
+        // H2's own JVM shutdown hook would close the database before the service's final commit
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:file:/x/db;MODE=PostgreSQL;DB_CLOSE_ON_EXIT=FALSE",
+            AccessStore.jdbcUrl("jdbc:h2:file:/x/db;MODE=PostgreSQL"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:mem:a;db_close_on_exit=true",
+            AccessStore.jdbcUrl("jdbc:h2:mem:a;db_close_on_exit=true"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:postgresql://db:5432/lmb",
+            AccessStore.jdbcUrl("jdbc:postgresql://db:5432/lmb"));
+        org.junit.jupiter.api.Assertions.assertEquals("jdbc:h2:file:/x/db;AUTO_SERVER=TRUE", // H2 refuses both
+            AccessStore.jdbcUrl("jdbc:h2:file:/x/db;AUTO_SERVER=TRUE"));
+    }
+
+    @Test
     void bootstrapRegisterRotateRevoke()
     {
         store = new AccessStore(h2(), "sa", "");

@@ -23,9 +23,11 @@ import java.util.zip.CRC32;
  * orders    (orderId order):    every live order's fields
  * levels    per symbol, BUY then SELL, best first: price, count, orderIds in FIFO order
  * dedupe    (insertion order):  firmId, clOrdId, code (LIVE codes carry the orderId)
- * pending   (timerId order):    scheduled transitions
+ * pending   (timerId order):    scheduled transitions: timerId, correlationId, symbolId, reasonCode, targetState,
+ *                               effectiveTimeNs, latestTimeNs
  * dayCycle  (definition order, one per symbol): lastTradePx, closePx, prevClosePx int64; closeSource int8;
- *           flags int8 (bit 0 tradedToday, bit 1 hasClose)
+ *           flags int8 (bit 0 tradedToday, bit 1 hasClose); lastClosePx int64, lastCloseDate int32,
+ *           lastCloseSource int8 (-1 none)
  * crc32 of everything above
  * </pre>
  * The bytes are split into chunks of at most {@link SnapshotSink#MAX_CHUNK_LENGTH}.
@@ -235,6 +237,7 @@ final class SnapshotCodec
             out.i32(p.reasonCode);
             out.i8(p.targetState);
             out.i64(p.effectiveTimeNs);
+            out.i64(p.latestTimeNs);
         }
 
         // day-cycle section
@@ -246,6 +249,9 @@ final class SnapshotCodec
             out.i64(s.prevClosePx);
             out.i8(s.closeSource);
             out.i8((s.tradedToday ? 1 : 0) | (s.hasClose ? 2 : 0));
+            out.i64(s.lastClosePx);
+            out.i32(s.lastCloseDate);
+            out.i8(s.lastCloseSource);
         }
 
         final CRC32 crc = new CRC32();
@@ -435,7 +441,7 @@ final class SnapshotCodec
         final int nPending = in.i32();
         for (int i = 0; i < nPending; i++)
         {
-            m.pending.add(new PendingTransition(in.i64(), in.i64(), in.i64(), in.i32(), in.i8(), in.i64()));
+            m.pending.add(new PendingTransition(in.i64(), in.i64(), in.i64(), in.i32(), in.i8(), in.i64(), in.i64()));
         }
         for (int i = 0; i < nSym; i++)
         {
@@ -445,7 +451,11 @@ final class SnapshotCodec
             s.prevClosePx = in.i64();
             s.closeSource = in.i8();
             final byte flags = in.i8();
-            if (s.closeSource < Codes.CLOSE_NONE || s.closeSource > Codes.CLOSE_PREVIOUS_CLOSE || (flags & ~3) != 0)
+            s.lastClosePx = in.i64();
+            s.lastCloseDate = in.i32();
+            s.lastCloseSource = in.i8();
+            if (s.closeSource < Codes.CLOSE_NONE || s.closeSource > Codes.CLOSE_PREVIOUS_CLOSE || (flags & ~3) != 0 ||
+                s.lastCloseSource < -1 || s.lastCloseSource > Codes.CLOSE_PREVIOUS_CLOSE)
             {
                 throw new IllegalStateException("invalid day-cycle entry in snapshot");
             }

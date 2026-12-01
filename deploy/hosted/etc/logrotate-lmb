@@ -1,0 +1,12 @@
+# /etc/logrotate.d/lmb: files the LMB units write outside the journal. GC logs (<name>-gc.log*) rotate in
+# the JVM (LMB_GC_LOG_FILES x LMB_GC_LOG_SIZE) and are not listed here.
+/var/log/lmb/fix-tls.log /var/log/lmb/*-pin.log {
+    daily
+    rotate 14
+    maxsize 100M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

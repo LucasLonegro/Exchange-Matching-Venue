@@ -8,6 +8,8 @@ import io.lmb.sbe.BooleanType;
 import io.lmb.sbe.CancelOrderDecoder;
 import io.lmb.sbe.CancelReason;
 import io.lmb.sbe.CommandAppliedEncoder;
+import io.lmb.sbe.DayRolledEncoder;
+import io.lmb.sbe.DayRolloverDecoder;
 import io.lmb.sbe.EventHeaderEncoder;
 import io.lmb.sbe.ExecType;
 import io.lmb.sbe.ExecutionReportEncoder;
@@ -77,6 +79,8 @@ final class ScriptedShard implements ShardStateMachine
     private final ExecutionReportEncoder er = new ExecutionReportEncoder();
     private final MassCancelDoneEncoder mcd = new MassCancelDoneEncoder();
     private final CommandAppliedEncoder applied = new CommandAppliedEncoder();
+    private final DayRolloverDecoder rollover = new DayRolloverDecoder();
+    private final DayRolledEncoder rolled = new DayRolledEncoder();
 
     private final Set<String> dedupe = new HashSet<>();
     private final Map<String, Order> byKey = new HashMap<>();
@@ -136,6 +140,7 @@ final class ScriptedShard implements ShardStateMachine
             case CancelOrderDecoder.TEMPLATE_ID -> onCancel(buffer, offset);
             case ReplaceOrderDecoder.TEMPLATE_ID -> onReplace(buffer, offset);
             case MassCancelDecoder.TEMPLATE_ID -> onMassCancel(buffer, offset);
+            case DayRolloverDecoder.TEMPLATE_ID -> onDayRollover(buffer, offset);
             default ->
             {
             }
@@ -353,6 +358,30 @@ final class ScriptedShard implements ShardStateMachine
         header(mcd.eventHeader());
         mcd.requestId(requestId).sessionId(sessionId).firmId(firmId).canceledCount(canceled).gatewayId(gatewayId).scope(scope);
         sink.onEvent(out, 0, MessageHeaderEncoder.ENCODED_LENGTH + mcd.encodedLength());
+    }
+
+    /** Expires every open order (END_OF_DAY), clears the dedupe table, emits DayRolled (no day-start header). */
+    private void onDayRollover(final DirectBuffer buffer, final int offset)
+    {
+        rollover.wrapAndApplyHeader(buffer, offset, hdr);
+        int expired = 0;
+        for (final Order o : book)
+        {
+            if (o.open)
+            {
+                o.open = false;
+                emit(o, ExecType.EXPIRED, OrdStatus.EXPIRED, 0, 0, 0, LiquidityFlag.NONE, RejectReason.NONE,
+                    CancelReason.END_OF_DAY, 0, 0, 0);
+                expired++;
+            }
+        }
+        book.clear();
+        byKey.clear();
+        dedupe.clear();
+        rolled.wrapAndApplyHeader(out, 0, hdrEnc);
+        header(rolled.eventHeader());
+        rolled.correlationId(rollover.correlationId()).tradingDate(rollover.tradingDate()).expiredOrders(expired);
+        sink.onEvent(out, 0, MessageHeaderEncoder.ENCODED_LENGTH + rolled.encodedLength());
     }
 
     private void header(final EventHeaderEncoder h)

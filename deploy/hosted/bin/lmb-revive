@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Hosted profile, every morning before pre-open (lmb-hosted-revive.timer): a cluster member that hit its start
+# limit (3 restarts in 10 minutes, lmb@.service) stays down; nobody watches the VM at night. Log what failed,
+# clear the failed state and start lmb.target again (running units are untouched). A deterministic crash just
+# fails again (3 more tries).
+set -euo pipefail
+failed=$(systemctl list-units --state=failed --plain --no-legend 'lmb@*' 'lmb-aeronmd@*' | awk '{print $1}')
+if [ -n "$failed" ]; then
+  echo "<4>reviving failed units: $(echo $failed)"
+  # shellcheck disable=SC2086
+  systemctl reset-failed $failed
+fi
+systemctl start lmb.target

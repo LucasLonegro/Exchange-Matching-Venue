@@ -48,6 +48,10 @@ final class Symbol
     byte closeSource = Codes.CLOSE_NONE;
     /** Official close of the previous trading day. */
     long prevClosePx = Codes.NULL_PRICE;
+    /** The last ClosingPrice emitted (any day), echoed in every SymbolDefined; lastCloseSource -1 when none. */
+    long lastClosePx = Codes.NULL_PRICE;
+    int lastCloseDate;
+    byte lastCloseSource = -1;
 
     void resetDayCycle()
     {
@@ -57,6 +61,9 @@ final class Symbol
         closePx = Codes.NULL_PRICE;
         closeSource = Codes.CLOSE_NONE;
         prevClosePx = Codes.NULL_PRICE;
+        lastClosePx = Codes.NULL_PRICE;
+        lastCloseDate = 0;
+        lastCloseSource = -1;
     }
 
     Symbol(final int idx, final int symbolId, final int windowSize)

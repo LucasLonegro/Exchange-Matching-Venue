@@ -29,9 +29,12 @@ cluster-node (`io.lmb.cluster`)
 |---|---|
 | `ClusterNodeMain` | `main`: `NodeConfig.from(Topology.load())`, launches `ClusterNode` + `NodeMetrics`, prints `LMB_READY cluster-node <shard>-<member>`. |
 | `NodeConfig` | All member keys (table below); public fields so tests can adjust them. `memberDir()`, `clusterId()`. |
-| `ClusterNode` | Assembles driver, Archive, ConsensusModule, container, `EventStore`, `EventStreamServer`, periodic snapshot trigger. `role()`, `commitPosition()`, `snapshotCount()`, `triggerSnapshot()`. |
+| `ClusterNode` | Assembles driver, Archive, ConsensusModule, container, `EventStore`, `EventStreamServer`, periodic and day-roll snapshot triggers, log purger, log-behind watchdog. `role()`, `commitPosition()`, `snapshotCount()`, `triggerSnapshot()`. |
+| `DayRollSnapshotTrigger`, `DaySnapshots` | Leader snapshots after each advancing day roll; `<memberDir>/day-snapshots.txt` lists the day snapshots (section 7). |
+| `LogPurger` | Raft log retention `lmb.cluster.log.retainDays` (section 7). |
+| `LogSeeder` | Start-up re-seed of a member whose log ends before the peers' purged logs start; check used by the watchdog. |
 | `ShardClusteredService` | `ClusteredService` around the machine: commands, timers, snapshots (HEADER/CHUNK*/END). |
-| `EventStore`, `EventIndex` | Writes the event recording and its index (section 5). |
+| `EventStore`, `EventIndex` | Writes the event recording, its index and the day index; rolls segments at day start (section 5). |
 | `EventStreamServer` | Serves the EVENT_CONTROL protocol, starts Archive replays toward consumers. |
 | `NodeMetrics` | Prometheus endpoint (`lmb_cluster_*`). |
 | `ClusterBackupNode`, `ClusterBackupMain` | Aeron `ClusterBackup` for DR. |
@@ -71,6 +74,13 @@ Defaults are the local profile.
 | `lmb.cluster.sessionTimeoutMs` | 10000 | Ingress session timeout (clients send keep-alives). |
 | `lmb.cluster.maxSessions` | 128 | Concurrent ingress sessions. |
 | `lmb.cluster.snapshotIntervalSec` | 0 | Leader snapshots this often; 0 = off. |
+| `lmb.cluster.snapshotOnDayRoll` | true | Leader snapshots once per DayRollover that advanced the date (section 7). |
+| `lmb.cluster.daySnapshotTimeoutMs` | 30000 | Day snapshot requested but not in the recording log after this: failure, requested again. |
+| `lmb.cluster.log.retainDays` | 0 | Keep the Raft log needed to recover from the day snapshot of N rolls ago; 0 = never purge. |
+| `lmb.cluster.log.purgeIntervalSec` | 60 | Purger re-check interval (it also runs right after each day snapshot). |
+| `lmb.cluster.log.seedFromPeers` | true | At start, re-seed from the latest snapshot if the log ends before the peers' logs start (members > 1). |
+| `lmb.cluster.log.seedProbeTimeoutMs` | 10000 | Start-up probe waits this long for one peer archive to answer; none = no check. |
+| `lmb.cluster.log.behindCheckSec` | 30 | Watchdog interval for a running follower whose commit stands still; 0 = off. |
 | `lmb.cluster.secret` | unset | Ingress shared secret; unset = no authentication. |
 | `lmb.cluster.metrics.enabled` | true | Prometheus on member base port + `METRICS_OFFSET`. |
 | `lmb.events.indexInterval` | 64 | One index entry every N events. |
@@ -79,6 +89,7 @@ Defaults are the local profile.
 | `lmb.events.maxSessions` | 256 | Concurrent consumers per member. |
 | `lmb.events.retention.maxSegments` | 0 | Keep at most N closed event segments (0 = unlimited); see 5.4. |
 | `lmb.events.retention.maxAgeSec` | 0 | Delete closed segments older than this (0 = unlimited). |
+| `lmb.events.retention.days` | 0 | Keep the closed segments of the last N trading days (0 = unlimited); see 5.4. |
 | `lmb.events.retention.intervalSec` | 60 | How often retention runs. |
 
 ### Backup (`ClusterBackupMain`)
@@ -135,8 +146,8 @@ Member base port = `Topology.memberBasePort(shard, member)` (default `20000 + 10
 | +4 | `LOG_OFFSET` | Raft log (manual control mode) |
 | +5 | `CATCHUP_OFFSET` | Catch-up |
 | +6 | `EVENT_CONTROL_OFFSET` | Event stream requests, stream 7000 |
-| +7 | `ARCHIVE_RESPONSE_OFFSET` | unused (archive responses use ephemeral ports) |
-| +8 | `BACKUP_OFFSET` | ClusterBackup catch-up endpoint (backup only) |
+| +7 | `ARCHIVE_RESPONSE_OFFSET` | consensus endpoint of the start-up re-seed's ClusterBackup (before the CM starts); archive responses use ephemeral ports |
+| +8 | `BACKUP_OFFSET` | ClusterBackup catch-up endpoint (backup, and a member's start-up re-seed) |
 | +9 | `METRICS_OFFSET` | Prometheus HTTP `/metrics` |
 
 Client side: response stream 7001 and data stream 7002 on ephemeral ports of `lmb.client.host`.
@@ -157,32 +168,70 @@ own Archive records it. The machine is deterministic, so all members hold byte-i
 with `eventSeq <= lastRecordedSeq` are dropped (already recorded). A member restored from a snapshot
 whose event files were lost starts at `S+1` and answers `TOO_OLD` for earlier events.
 
+**Day segments.** When `append` records a `DayRolled` (eventSeq D, the day start), it adds (tradingDate,
+D) to the day index and the next event (D+1, the first of the day-start header in the same log entry)
+goes to a new segment: the new recording is started, the old one drained and stopped, and the index
+switches in one step. So a closed segment is `[D_prev+1 .. D]`: the header of a day, the day, and the
+DayRolled that ends it (several segments if the service restarted that day). The cut depends only on
+eventSeq: identical on every member and after a crash at any point (a crash between DayRolled and the
+roll just means the restart opens the D+1 segment). A roll costs the service thread about 3-20 ms
+(two Archive control round trips, two fsyncs; logged, `lmb_cluster_segment_roll_ns`).
+Note: the boundary is D+1, i.e. inside the DayRollover log entry (before its header and
+CommandApplied), not after the entry, so that the day's header belongs to the day's segment.
+
 ### 5.2 Index (`<memberDir>/events/`)
 
 * `segments.dat`: 16-byte LE records `(recordingId, firstSeq)`, rewritten atomically (tmp + move + fsync).
 * `seg-<recordingId>.idx`: 16-byte LE `(eventSeq, startPosition)` every `lmb.events.indexInterval`
   events (not fsynced). On start every segment is validated against the Archive catalog and its last
   eventSeq found by replaying its tail, so a lost or torn index only costs scanning.
+* `days.dat`: 16-byte LE `(tradingDate:i32, 0:i32, dayRolledSeq:i64)` per retained day start, rewritten
+  atomically at each DayRolled and after retention. On start it is checked (record size, increasing seqs)
+  and merged with the DayRolled events the tail scans see (a DayRolled recorded just before a crash is
+  the last event of its segment) and with the day start the loaded snapshot carries (section 7); a missing
+  or invalid file is rebuilt by scanning every segment. Days past both the recorded range and the
+  machine's restored seq, or before the first retained seq - 1, are dropped. A re-seeded member thus holds
+  the shard's latest day start although its DayRolled lies in events it never recorded; retention counts
+  that day like the others, so the member purges like its peers from the next roll on. `EventIndex.days()`,
+  `latestDayStart()` (0 = never rolled), `latestTradingDate()`.
 
 ### 5.3 Serving (EVENT_CONTROL)
 
-A consumer sends REQUEST(afterSeq or -1 = latest, response and data endpoints) to member base + 6,
-stream 7000. The member answers REPLAY_STARTED (Archive replay session id, resolved afterSeq, endSeq or
+A consumer sends REQUEST(afterSeq, response and data endpoints) to member base + 6, stream 7000.
+afterSeq is an eventSeq or a start the member resolves: `LATEST` (-1) = its last seq, `DAY_START` (-2) =
+its latest day start but never before its first retained seq - 1 (0 on a shard that never rolled),
+`EARLIEST` (-3) = first retained seq - 1. A member that has not applied the latest DayRolled yet
+(lagging) resolves DAY_START to the previous day start; a member rebuilt from a snapshot without event
+files resolves it to its first seq - 1 (it may lack the header). A re-seeded member that kept older event files
+resolves it to the shard's day start (from the seeded snapshot) and answers GAP: the client asks a peer. `ClusterEventStreamClient` adopts the
+resolved value from the first REPLAY_STARTED (`resolvedStart()`), so a failover continues by seq. The member answers REPLAY_STARTED (Archive replay session id, resolved afterSeq, endSeq or
 -1 when following live) or UNAVAILABLE (NOT_READY, TOO_OLD, GAP, BUSY, ERROR, WRONG_SHARD, with the
 member's first/last seq), then HEARTBEATs every 250 ms while KEEPALIVEs arrive. The events arrive as an
 Archive replay on the consumer's data endpoint (stream 7002), starting at the nearest index entry at or
 before the wanted seq, so up to `indexInterval` duplicates are possible; the client drops them. Closed
-segments are replayed bounded, the live one follows live. Full wire layout: `EventProtocol` javadoc.
+segments are replayed bounded, the live one follows live. When a followed live segment ends (day roll)
+the replay ends and the client asks the same member again for the rest (once without progress, then it
+fails over). A request that lands during a roll (live recording stopped, successor not yet in the index)
+is held by the server for up to 1 s instead of being refused. TOO_OLD answers are retried (a member may
+be lagging); once every member answered TOO_OLD for the current position the client logs it once and
+exposes `isTooOld()`, `firstRetainedSeq()` (smallest first seq in the answers), `tooOldEvents()`; it does
+not move by itself: the consumer restarts from EARLIEST or DAY_START. Full wire layout: `EventProtocol`
+javadoc.
 
 ### 5.4 Retention
 
 `EventStore` purges closed segments (never the live one) according to `lmb.events.retention.*`
-(`EventRetention`): the oldest segments beyond `maxSegments` and those whose recording stopped more
-than `maxAge` ago are removed from `segments.dat` first, then their Archive recording is purged and
-the index file deleted. Afterwards the member's first available eventSeq moves forward and requests for
-older events get `TOO_OLD` (the client goes to another member). Segments are only rolled when the
-service restarts; there is no rollover by size yet, so retention only helps members that restart
-(see gaps).
+(`EventRetention`, the stricter rule wins, always an oldest prefix): the oldest segments beyond
+`maxSegments`, those whose recording stopped more than `maxAge` ago, and with `days` = N those ending at
+or before the day start N days before the latest one (so the N closed trading days before the current
+one stay, however many segments each has). They are removed from `segments.dat` first, then their
+Archive recording is purged (retried while a replay holds it) and the index file deleted; day starts
+before the new first seq - 1 leave `days.dat`. Afterwards the member's first available eventSeq moves
+forward and requests for older events get `TOO_OLD`.
+
+Metrics: `lmb_cluster_first_event_seq` (first retained), `lmb_cluster_day_start_seq`,
+`lmb_cluster_trading_date`, `lmb_cluster_retained_days`, `lmb_cluster_event_segments`,
+`lmb_cluster_segment_rolls`, `lmb_cluster_segment_roll_ns`.
 
 ## 6. Reading the Raft log back (for the shadow replayer)
 
@@ -268,13 +317,66 @@ try (RaftLogReader log = RaftLogReader.open(memberDir))   // dir containing clus
 
 ## 7. Snapshots, log growth, recovery
 
-* Snapshots: `lmb.cluster.snapshotIntervalSec` on the leader, or `ClusterTool <clusterDir> snapshot`.
-  The service snapshot is HEADER(type 1, version 1, shardId, lastEventSeq, logPosition),
-  CHUNK(type 2, machine bytes)*, END(type 3, chunkCount, lastEventSeq). Timers live in the CM snapshot.
-* The Raft log is never purged by the node (the replayer reads it from position 0). Purge with
-  ClusterTool only together with an archive of the log elsewhere.
+* Snapshots: day roll (below), `lmb.cluster.snapshotIntervalSec` on the leader, or
+  `ClusterTool <clusterDir> snapshot`. The service snapshot is HEADER(type 1, version 1, shardId,
+  lastEventSeq, logPosition, dayRollDate i32, dayStartSeq i64, dayRollPosition i64), CHUNK(type 2, machine
+  bytes)*, END(type 3, chunkCount, lastEventSeq). The day fields (latest roll applied: trading date,
+  DayRolled eventSeq, entry log position; 0/0/-1 if none) are restored on load (`day_roll_date`, the
+  roll's coverage, `day_snapshot_date` when the snapshot covers it) and the day start goes to the event
+  store's day index.
+  Timers live in the CM snapshot.
+* Day-roll snapshot (`snapshotOnDayRoll`): every member's service records the log position of the
+  latest entry that emitted `DayRolled` (live or replayed). The leader's `DayRollSnapshotTrigger`
+  requests a snapshot (ClusterControl toggle) while that roll has no valid service SNAPSHOT entry at or
+  after it in `recording.log`. Coverage, not the event, drives it: a restart replays only rolls after its
+  snapshot (no duplicate), a leader elected between roll and snapshot takes it, a periodic or manual
+  snapshot after the roll counts. Not recorded within `daySnapshotTimeoutMs`: failure, logged, retried.
+  A rejected or same-date roll emits no `DayRolled` and takes none. The first snapshot at or after a
+  roll appends `snapshotPosition tradingDate rollPosition` to `<memberDir>/day-snapshots.txt` (fsynced).
+  A roll arriving while the previous one is uncovered is a missed day snapshot (WARN, metric); the
+  next one catches up. A roll that skips calendar days is one roll.
+* Log purge (`log.retainDays` = N > 0, `LogPurger`, every member on its own): purge points are the day
+  snapshots of `day-snapshots.txt` that `recording.log` confirms (valid CM and service SNAPSHOT entries
+  at that position, recordings present). keep = the (N+1)th newest; the term recording(s) lose whole
+  archive segments below keep (`purgeSegments`), snapshot recordings older than keep are deleted
+  (`purgeRecording`). The latest snapshot always stays, so recovery is unaffected. The Archive refuses
+  while a replay is active (a follower or backup catching up): counted as a failure, retried every
+  `purgeIntervalSec`. `recording.log` entries of purged snapshots stay (Aeron only loads the latest);
+  `RaftLogReader` drops snapshots and terms whose recording is gone and reports `startPosition() > 0`.
+* Re-seed (`LogSeeder`, start-up, members > 1): Aeron cannot catch up a member whose log ends before
+  the leader's log start (replay and replication fail with INVALID_POSITION forever). Before the CM
+  starts the member probes the peers' archives (newest log recording's start); if the highest start is
+  past its own log end (away for more than N rolls, or an empty disk) it moves `cluster/` to
+  `cluster.replaced/`, purges its old log and snapshot recordings and runs an Aeron `ClusterBackup`
+  (source ANY, latest snapshot) into its own cluster dir and Archive until BACKING_UP, then starts the
+  CM, which catches up from there. Failed attempts are retried until closed. Its event files are kept;
+  events between its old end and the snapshot are TOO_OLD/GAP on this member (served by peers). Its day
+  state comes from the seeded snapshot at once (trading date, day start, DAY_START, `day_roll_date`,
+  `day_snapshot_date`), and the snapshot is appended to its `day-snapshots.txt` (a purge point) unless an
+  entry for that roll exists. Tested: `LogRetentionTest` (equal to the leader's right after the re-seed
+  and after the next roll).
+* Log-behind watchdog (`log.behindCheckSec`): a member that was running while the peers purged past it
+  (partition, or no peer answered the start-up probe) never re-seeds by itself. When its commit position
+  stood still over a check and two checks in a row find its log end below the peers' start, it raises
+  `lmb_cluster_log_behind_peers` and `ClusterNodeMain` exits with status 3; the supervisor's restart
+  re-seeds it.
 * A member whose disk was lost restarts from another member's snapshot/log via the normal Aeron
-  catch-up; its event stream then starts after the snapshot (TOO_OLD for older events).
+  catch-up, or the re-seed once the peers purged; its event stream then starts after the snapshot
+  (TOO_OLD for older events).
+
+Metrics (`lmb_cluster_*`): `day_roll_date`, `day_snapshot_date`, `day_snapshot_timestamp_ms`,
+`day_snapshots_missed`, `day_snapshot_failures`, `log_start_position`, `log_bytes_purged`,
+`log_purge_failures`, `reseeded`, `log_behind_peers`.
+
+Aeron's error handler (member and backup): an `AeronException` of category WARN (an `AeronEvent` /
+`ArchiveEvent` such as "onPublicationError ... failed to send response" or "controlSessionId=...
+terminated" when an archive client went away) is logged at WARN without a stack trace; errors at ERROR.
+
+Tests: `LogRetentionTest` (once per roll, rejected roll, restart, catch-up after the trigger was off;
+retainDays=1 single member moves the log start and restarts; three members: a follower away across two
+rolls re-seeds, the watchdog flags a running member behind, an empty-disk member re-seeds, the two
+re-seeded members carry the shard without the old leader; a backup down while the log was purged restarts on
+fresh directories), replayer `PurgedLogVerifyTest`.
 
 ## 8. Running by hand
 
@@ -290,11 +392,25 @@ Tests: `./mvnw -q -pl cluster-node test`, `./mvnw -q -pl cluster-client test`.
 
 * Commands accepted into a dead leader's ingress publication before the failure is detected are lost
   (about one flow-control window); the gateway must resubmit with possResend.
-* Event segments roll only on service restart; no rollover by size, so retention cannot trim a member
-  that never restarts.
+* Event segments roll at day start and on service restart only; no rollover by size, so a shard that
+  never gets a DayRollover keeps one growing live segment.
+* TOO_OLD is surfaced only when every member answered it for the position; a member that is down never
+  answers, so a consumer of a degraded shard just keeps retrying (watch `unavailableResponses()`).
+* DAY_START from a member rebuilt from a snapshot without its event files, or from a lagging member, may
+  resolve to a later or earlier point than the true latest day start (see 5.3).
 * `EventStore.append` waits forever if the event recording cannot keep up / never connects (disk full
   stalls the cluster; logged once).
-* `ARCHIVE_RESPONSE_OFFSET` unused: archive and client responses use ephemeral ports (firewalls).
+* Archive and client responses use ephemeral ports (firewalls).
+* Log purge: `recording.log` keeps the entries of purged snapshots (Aeron's invalidation is not public);
+  only tools that look past the latest snapshot see them, and `RaftLogReader` filters them.
+* Log purge ignores the followers' positions: a running follower more than N rolls behind is caught by the
+  watchdog and restarted (needs a supervisor that restarts on exit status 3), not kept from falling
+  behind. The start-up probe skips the check when no peer answers within `seedProbeTimeoutMs`.
+* Re-seed: event files are kept but the gap between the old end and the snapshot stays TOO_OLD on that
+  member; the old cluster dir is kept once as `cluster.replaced/`. After any restart
+  `day_snapshot_timestamp_ms` stays 0 until the next day snapshot (the loaded one has no wall-clock time).
+* Under a burst larger than a log term, a slow follower may lose its live log image and catch up through
+  the leader's archive about 10 s later (seen in tests with 256 KiB terms on a small machine).
 * A member lagging far behind fails a pinned consumer over only via the stall timeout; right after an
   election the client may rehome to a stale leader id once.
 * Event index files are not fsynced (validated on start).

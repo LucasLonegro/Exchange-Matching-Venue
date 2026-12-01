@@ -34,9 +34,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class MainsTest
 {
-    private static final int CONSOLIDATOR_METRICS = 35200;
-    private static final int FEED_BASE = 35210; // 4 venues x 2 lines: 35210-35217
-    private static final int SIM_METRICS = 35250;
+    private static final int CONSOLIDATOR_METRICS = 25200;
+    private static final int FEED_BASE = 25210; // 4 venues x 2 lines: 25210-25217
+    private static final int SIM_METRICS = 25250;
 
     /** Two shards, each a {@link FakeCommandClient}; no event streams. */
     static final class FakeVenueClients implements VenueClients

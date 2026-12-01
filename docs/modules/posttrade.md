@@ -7,16 +7,22 @@ after `restartBackoffMs` (the process keeps running).
 
 | Sink | Class | Output | Delivery |
 |---|---|---|---|
-| `tradestore` | `store.TradeStore` | JDBC: `pt_trade`, `pt_fill`, `pt_cursor` (H2 file locally, PostgreSQL in prod) | exactly-once (cursor row in the same transaction; inserts idempotent on (shard_id, event_seq)) |
+| `tradestore` | `store.TradeStore` | JDBC: `pt_trade`, `pt_fill`, `pt_cursor`, `pt_gap` (H2 file locally, PostgreSQL in prod) | exactly-once (cursor row in the same transaction; inserts idempotent on (shard_id, event_seq)) |
 | `dropcopy` | `dropcopy.DropCopySink` + `dropcopy.DropCopyEngine` | FIX 4.4 ExecutionReports over Artio (acceptor) | per client cursor; see below |
-| `surveillance` | `surveillance.SurveillanceSink` | JSON lines file locally, Kafka topic when `lmb.posttrade.kafka.bootstrap` is set | file: exactly-once; Kafka: at-least-once, dedupe on (shard, eventSeq) |
+| `surveillance` | `surveillance.SurveillanceSink` | JSON lines file per trading day locally, Kafka topic when `lmb.posttrade.kafka.bootstrap` is set | file: exactly-once; Kafka: at-least-once, dedupe on (shard, eventSeq) |
+
+Missed days: when a sink's cursor is no longer retained (the process was down longer than the event retention), the
+runner logs, reopens the shard at `EARLIEST` and calls `onGap(shard, last, first)` before the first retained event
+(per-sink `lmb_posttrade_sink_gaps` / `_sink_gap_events`). The trade store inserts `pt_gap(consumer, shard_id,
+last_seq, first_seq, detected_ts_ns)` in the transaction of the cursor that moves past it, logs a WARN and counts
+`lmb_posttrade_store_gaps`; surveillance writes a Gap record (below). The lost trades are not recovered.
 
 ## Classes
 | Class | Role |
 |---|---|
 | `PostTradeMain` | process entry: topology, firm/symbol directories, `VenueClients.connect`, READY line, SIGTERM |
 | `PostTrade` | one instance, usable in-process: builds the enabled sinks, runners, drop copy engine, metrics endpoint |
-| `io.lmb.api.SinkRunner` (common) | thread per sink: polls a stream per shard, drops redeliveries (eventSeq <= cursor), fails the sink on a gap, restarts it |
+| `io.lmb.api.SinkRunner` (common) | thread per sink: polls a stream per shard, drops redeliveries (eventSeq <= cursor), fails the sink on a gap (`onGap` instead when the cursor is purged), restarts it |
 | `io.lmb.api.PostTradeSink` (common) | sink SPI: `open` returns the durable cursor per shard, `onEvent`, `doWork`, `close(clean)` |
 | `CursorFile` | key=value + CRC32 checkpoint file, tmp + fsync + atomic rename |
 | `PostTradeMetrics` | `lmb_posttrade_*` Prometheus metrics |
@@ -33,8 +39,16 @@ after `restartBackoffMs` (the process keeps running).
   resting order) is ExecType(150)=4, Text(58)=`SELF_TRADE`, LeavesQty(151)=0, no ExecRestatementReason(378), and no
   fill is reported for either order.
 - Each client has a per-shard cursor (last event offered to it). On logon it catches up from its cursor with a private
-  event stream reader, then switches to the live stream. A new client starts at the beginning of the retained stream;
-  Logon tag LmbResumeFrom(20010) `shard:eventSeq;shard:eventSeq` overrides the stored cursor.
+  event stream reader, then switches to the live stream. Logon tag LmbResumeFrom(20010) `shard:eventSeq;shard:eventSeq`
+  overrides the stored cursor. A new client (cursor 0, shard not in LmbResumeFrom) starts at `DAY_START`: today's
+  reports only (cursor set to the day start once the reader resolves it).
+- Cursor before the retained events (client offline longer than the event retention, or an old LmbResumeFrom): the
+  catch-up reader reports `isTooOld()`; the sink reopens it at `EARLIEST`, accepts the gap, WARNs once and counts
+  `lmb_posttrade_dropcopy_cursor_clamped`; that catch-up's reports carry PossResend(97)=Y. The purged reports are lost
+  for that client (the trade store still has them).
+- Pruning: `seen.<compId>` (epoch ms; updated at logon, logoff, and each checkpoint while online) is kept in
+  `dropcopy.ckpt`; clients offline longer than `cursorRetentionDays` are dropped at open and at each checkpoint and
+  come back as new clients.
 - Resend semantics: cursors are checkpointed in `<dataDir>/dropcopy/dropcopy.ckpt` every `checkpointIntervalMs` and on
   a clean stop. After a clean stop (SIGTERM) a reconnecting client gets exactly the reports after the last one handed to
   Artio: nothing is sent twice. After a crash the cursors can lag by up to one interval; those reports are sent again
@@ -48,10 +62,19 @@ after `restartBackoffMs` (the process keeps running).
 One JSON object per ExecutionReport (every exec type) and per Trade; other events only advance the cursor. Every record
 starts `{"shard":S,"eventSeq":N,"type":"ExecutionReport"|"Trade","timestampNs":...,"execId":...` followed by the
 decoded fields (prices in cents, enum names as strings; a self-trade prevention cancel is
-`"execType":"CANCELED"` with `"cancelReason":"SELF_TRADE"` and no Trade record). File mode: the file is its own cursor (on start a torn last
-line is truncated and the largest eventSeq per shard is the resume point); flush = write + fsync every
-`checkpointIntervalMs`. Kafka mode: key = shard id, idempotent producer, acks=all; the cursor
-(`<dataDir>/surveillance-kafka.ckpt`) moves only after a successful `flush()`.
+`"execType":"CANCELED"` with `"cancelReason":"SELF_TRADE"` and no Trade record). Purged events leave
+`{"shard":S,"eventSeq":first-1,"type":"Gap","fromSeq":last+1,"toSeq":first-1}` (file and Kafka; its eventSeq is a lost
+event, so it is unique and moves the cursor).
+
+File mode: one file per trading day, `<stem>-<yyyymmdd>.jsonl` next to `lmb.posttrade.surveillance.file`
+(`<stem>.jsonl`; `00000000` before the first DayRolled). The first DayRolled to a date later than the current file's
+switches: the current file is flushed and fsynced, the next is written as `.tmp` with one
+`{"shard":S,"eventSeq":N,"type":"DayFile","tradingDate":D}` line per shard (N = last eventSeq seen, records or not),
+fsynced and renamed. DayFile lines are cursor markers, not events. A lagging shard's records go into the newest file.
+The newest file is the cursor: on start a leftover `.tmp` is deleted, a torn last line is truncated and the largest
+eventSeq per shard in that file only is the resume point, so older files can be archived or deleted. Flush = write +
+fsync every `checkpointIntervalMs`. Kafka mode: key = shard id, idempotent producer, acks=all; the cursor
+(`<dataDir>/surveillance-kafka.ckpt`) moves only after a successful `flush()`; no day files, no DayFile records.
 
 ## Configuration
 Every key: system property / environment, then the topology file, then the default. `<dataDir>` =
@@ -65,7 +88,7 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.pollLimit` | 256 | events per shard per runner poll |
 | `lmb.posttrade.restartBackoffMs` | 1000 | wait before reopening a failed sink |
 | `lmb.posttrade.tradestore.enabled` | true | |
-| `lmb.posttrade.db.url` | `jdbc:h2:file:<dataDir>/tradestore;MODE=PostgreSQL` | JDBC URL (PostgreSQL in prod) |
+| `lmb.posttrade.db.url` | `jdbc:h2:file:<dataDir>/tradestore;MODE=PostgreSQL` | JDBC URL (PostgreSQL in prod); an H2 URL gets `DB_CLOSE_ON_EXIT=FALSE` so the final commit at SIGTERM runs before H2 closes |
 | `lmb.posttrade.db.user` / `.password` | `sa` / empty | |
 | `lmb.posttrade.tradestore.commitIntervalMs` | 100 | |
 | `lmb.posttrade.tradestore.commitBatch` | 1000 | |
@@ -81,10 +104,11 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.dropcopy.termBufferLength` | 262144 | embedded driver term length |
 | `lmb.posttrade.dropcopy.deleteLogsOnStart` | false | wipe Artio logs and archive (resets FIX sequence numbers) |
 | `lmb.posttrade.dropcopy.checkpointIntervalMs` | 1000 | |
+| `lmb.posttrade.dropcopy.cursorRetentionDays` | 30 | offline clients older than this are pruned; <= 0 never |
 | `lmb.posttrade.surveillance.enabled` | true | |
 | `lmb.posttrade.kafka.bootstrap` | none | Kafka bootstrap servers; none = JSON lines file |
 | `lmb.posttrade.surveillance.topic` | `lmb.surveillance` | |
-| `lmb.posttrade.surveillance.file` | `<dataDir>/surveillance.jsonl` | |
+| `lmb.posttrade.surveillance.file` | `<dataDir>/surveillance.jsonl` | stem of the day files `surveillance-<yyyymmdd>.jsonl` |
 | `lmb.posttrade.surveillance.checkpointIntervalMs` | 1000 | flush / fsync / Kafka cursor interval |
 
 ## Running
@@ -94,12 +118,15 @@ close their sinks cleanly (final commit, checkpoint, FIX logouts), then the FIX 
 connection.
 
 ## Tests
-`./mvnw -q -pl posttrade test` (16 tests, no Docker or network): TradeStoreTest 6, CursorFileTest 1,
+`./mvnw -q -pl posttrade test` (19 tests, no Docker or network): TradeStoreTest 7 (incl. a purged range: one `pt_gap`
+row, not repeated after a restart), CursorFileTest 1,
 DropCopySinkTest 5 (per-firm/ALL filtering over a real FIX initiator, catch-up then live, refused logons, clean restart
-without resend, SELF_TRADE cancel in Text(58), firm logons needing the DROP_COPY scope), SurveillanceSinkTest 3 (record content, recovery from lost and torn
-writes with redelivery, SELF_TRADE cancel record),
+without resend, SELF_TRADE cancel in Text(58), firm logons needing the DROP_COPY scope), SurveillanceSinkTest 5 (record
+content, recovery from lost and torn writes with redelivery, SELF_TRADE cancel record, Gap record not repeated after a
+restart, day-file switch at DayRolled with a lagging shard, restart mid-day from the newest file with the old one
+deleted, live switch),
 PostTradeTest 1 (local profile end to end: READY line, metrics endpoint, restart on the same data dir without duplicates).
-Ports: drop copy tests FIX 37000-37049, PostTradeTest FIX 37050-37089 and metrics 37150-37189.
+Ports: drop copy tests FIX 27000-27049, PostTradeTest FIX 27050-27089 and metrics 27150-27189 (test ports stay below the kernel ephemeral range, 32768+).
 
 ## Known gaps
 - Kafka output is untested (no broker in tests); `lmb_posttrade_surveillance_errors` is never incremented (failures show
@@ -108,7 +135,9 @@ Ports: drop copy tests FIX 37000-37049, PostTradeTest FIX 37050-37089 and metric
 - Catch-up switches to live when a client's reader reaches the runner's position; under a sustained rate higher than one
   reader poll per loop it can lag behind for a while (it does not lose reports).
 - A drop copy session is authenticated at logon only: revoking its key does not end a connected session.
-- Drop copy client cursors are never pruned; a new SenderCompID replays the whole retained stream (use LmbResumeFrom).
-- The surveillance file is scanned fully on start to find the resume point (fine for a day's file, slow for huge ones).
+- Drop copy: a clamped client silently misses the purged reports (only WARN + counter; no FIX-level notice).
+- The newest surveillance day file is scanned fully on start (one day). Day files are never pruned or archived here.
+- The file date comes only from DayRolled events: after a gap that purged the DayRolled, records stay in the previous
+  day's file until the next roll.
 - `PostTradeMain` is not tested as a separate process (SIGTERM); its ready logic is tested in-process.
 - No S3/WORM archiver or ClickHouse loader (listed in ARCHITECTURE.md 5.5); schema migration has no cross-instance lock.

@@ -134,8 +134,11 @@ public final class RaftLogReader implements AutoCloseable
             }
         }
         terms.sort(Comparator.comparingLong(Term::leadershipTermId));
+        final Map<Long, Recording> catalog = readCatalog(archiveDir);
+        // a purged snapshot keeps its (valid) recording log entry; only snapshots still in the archive count
+        snapshots.removeIf(s -> !catalog.containsKey(s.recordingId()));
         final RaftLogReader reader = new RaftLogReader(archiveDir, List.copyOf(terms), List.copyOf(snapshots));
-        reader.buildSpans(readCatalog(archiveDir));
+        reader.buildSpans(catalog);
         return reader;
     }
 
@@ -148,8 +151,7 @@ public final class RaftLogReader implements AutoCloseable
             final Recording r = catalog.get(t.recordingId());
             if (r == null)
             {
-                throw new IllegalStateException("log recording " + t.recordingId() + " of term " + t.leadershipTermId() +
-                    " is not in the archive catalog of " + archiveDir);
+                continue; // purged (e.g. the old log of a member re-seeded from a snapshot)
             }
             final long recordedEnd = r.stopPosition() != AeronArchive.NULL_POSITION ? r.stopPosition() : scanEnd(r);
             long end = t.ended() ? t.logPosition() : (i + 1 < terms.size() ? terms.get(i + 1).termBaseLogPosition() : recordedEnd);
@@ -168,6 +170,7 @@ public final class RaftLogReader implements AutoCloseable
         return terms;
     }
 
+    /** Valid SNAPSHOT entries whose recordings are still in the archive (purged ones are left out). */
     public List<Snapshot> snapshots()
     {
         return snapshots;

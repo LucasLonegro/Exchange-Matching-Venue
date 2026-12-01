@@ -24,6 +24,7 @@ import static io.lmb.matcher.OrderScenarioTest.SYM;
 import static io.lmb.matcher.OrderScenarioTest.assertKinds;
 import static io.lmb.matcher.OrderScenarioTest.assertReject;
 import static io.lmb.matcher.OrderScenarioTest.t;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -62,7 +63,7 @@ class StateAndAuctionTest
         assertEquals(List.of("CMDREJ corr=6 t=12 r=INVALID_STATE_TRANSITION"), t(h.send(Cmd.state(6, SYM, SymbolState.CONTINUOUS, 0))));
         assertEquals(List.of("CMDREJ corr=7 t=12 r=UNKNOWN_SYMBOL"), t(h.send(Cmd.state(7, 42, SymbolState.HALTED, 0))));
         assertEquals(List.of("STATE corr=8 sym=1 rc=7 CONTINUOUS->HALTED cause=COMMAND"), t(h.send(Cmd.state(8, SYM, SymbolState.HALTED, 0))));
-        assertEquals(List.of("CMDREJ corr=9 t=12 r=MALFORMED"), t(h.send(Cmd.poke(Cmd.state(9, SYM, SymbolState.HALTED, 0), 22, 9))));
+        assertEquals(List.of("CMDREJ corr=9 t=12 r=MALFORMED"), t(h.send(Cmd.poke(Cmd.state(9, SYM, SymbolState.HALTED, 0), 30, 9))));
     }
 
     @Test
@@ -327,7 +328,8 @@ class StateAndAuctionTest
         h.send(Cmd.limit(SA, 2, A, 2, Side.BUY, 9_900, 10));
         final List<Ev> evs = h.send(Cmd.dayRoll(77, 20261117));
         // per symbol: implicit close (neither symbol entered CLOSED), state reset, reference from the close
-        assertKinds(evs, "ER:EXPIRED", "ER:EXPIRED", "DELTA", "DELTA", "CLOSE", "STATE", "REF", "CLOSE", "STATE", "DAYROLLED");
+        assertKinds(evs, "ER:EXPIRED", "ER:EXPIRED", "DELTA", "DELTA", "CLOSE", "STATE", "REF", "CLOSE", "STATE", "DAYROLLED",
+            "SYMDEF", "SYMDEF", "POSCARRIED", "POSCARRIED");
         assertEquals(4, evs.get(0).er().cumQty()); // cum kept on the report
         assertEquals("CLOSE sym=1 px=9900 prev=" + Cmd.NULL + " date=0 src=LAST_TRADE", evs.get(4).text());
         assertEquals("STATE corr=77 sym=1 rc=0 CONTINUOUS->PRE_OPEN cause=DAY_ROLLOVER", evs.get(5).text());
@@ -342,7 +344,7 @@ class StateAndAuctionTest
         h.send(Cmd.state(1, SYM, SymbolState.CONTINUOUS, 0));
         assertKinds(h.send(Cmd.limit(SA, 1, A, SYM, Side.BUY, 9_900, 10)), "ER:NEW", "DELTA");
         final List<String> roll = t(h.send(Cmd.dayRoll(78, 20261118)));
-        assertEquals("DAYROLLED corr=78 date=20261118 n=1", roll.get(roll.size() - 1));
+        assertTrue(roll.contains("DAYROLLED corr=78 date=20261118 n=1"), roll::toString);
     }
 
     @Test
@@ -361,7 +363,7 @@ class StateAndAuctionTest
         final Harness r = h.restoreCopy();
         assertEquals(20261117, r.m.tradingDate);
         final List<String> roll = t(h.send(Cmd.dayRoll(80, 20261118)));
-        assertEquals("DAYROLLED corr=80 date=20261118 n=1", roll.get(roll.size() - 1));
+        assertTrue(roll.contains("DAYROLLED corr=80 date=20261118 n=1"), roll::toString);
     }
 
     @Test
@@ -383,6 +385,104 @@ class StateAndAuctionTest
         assertEquals(List.of(), t(h.apply(new Harness.Entry(null, 999, h.logPosition += 64, h.now))));
         // unknown symbol is rejected at scheduling time
         assertEquals(List.of("CMDREJ corr=13 t=12 r=UNKNOWN_SYMBOL"), t(h.send(Cmd.state(13, 77, SymbolState.HALTED, t0 + 9_000_000))));
+    }
+
+    static final long MS = 1_000_000L;
+    static final long DAY = 86_400_000L * MS;
+
+    @Test
+    void scheduledTransitionFiringAfterItsLatestTimeNeverApplies()
+    {
+        final Harness h = new Harness().standard();
+        h.send(Cmd.state(5, SYM, SymbolState.AUCTION_CALL, 0)); // opening auction
+        final long t0 = h.now;
+        // the 09:00 CONTINUOUS timer is inside the shard when it stops; it fires at the restart two days later
+        assertEquals(List.of(), t(h.send(Cmd.state(10, SYM, SymbolState.CONTINUOUS, t0 + MS, t0 + 4 * MS))));
+        h.now = t0 + 2 * DAY;
+        assertEquals(List.of("CMDREJ corr=10 t=12 r=EXPIRED_TRANSITION"), t(h.advanceTo(h.now)));
+        assertEquals(Codes.AUCTION_CALL, h.m.symbols.get(0).state, "the stale day was not opened");
+        assertEquals(0, h.m.pending.size());
+
+        // on time (at the deadline), late but within latestTimeNs, and exactly at latestTimeNs: applies
+        long e = h.now + MS;
+        h.send(Cmd.state(11, SYM, SymbolState.CONTINUOUS, e, e + 3 * MS));
+        assertEquals(List.of("AUCT sym=1 px=" + NULL + " v=0 imb=0 side=255 final=TRUE",
+            "STATE corr=11 sym=1 rc=7 AUCTION_CALL->CONTINUOUS cause=COMMAND"), t(h.advanceTo(e)));
+        e = h.now + MS;
+        h.send(Cmd.state(12, SYM, SymbolState.HALTED, e, e + 3 * MS));
+        h.now = e + 2 * MS;
+        assertEquals(List.of("STATE corr=12 sym=1 rc=7 CONTINUOUS->HALTED cause=COMMAND"), t(h.advanceTo(h.now)));
+        e = h.now + MS;
+        h.send(Cmd.state(13, SYM, SymbolState.CONTINUOUS, e, e));
+        h.now = e;
+        assertEquals(List.of("STATE corr=13 sym=1 rc=7 HALTED->CONTINUOUS cause=COMMAND"), t(h.advanceTo(e)));
+
+        // latestTimeNs = 0: no limit, however late
+        e = h.now + MS;
+        h.send(Cmd.state(14, SYM, SymbolState.HALTED, e, 0));
+        h.now = e + 10 * DAY;
+        assertEquals(List.of("STATE corr=14 sym=1 rc=7 CONTINUOUS->HALTED cause=COMMAND"), t(h.advanceTo(h.now)));
+
+        // a window that ends before it starts is malformed; an immediate command ignores latestTimeNs
+        assertEquals(List.of("CMDREJ corr=15 t=12 r=MALFORMED"),
+            t(h.send(Cmd.state(15, SYM, SymbolState.CONTINUOUS, h.now + 2 * MS, h.now + MS))));
+        assertEquals(0, h.m.pending.size());
+        assertEquals(0, h.timersById.size());
+        assertEquals(List.of("STATE corr=16 sym=1 rc=7 HALTED->CONTINUOUS cause=COMMAND"),
+            t(h.send(Cmd.state(16, SYM, SymbolState.CONTINUOUS, 0, 1))));
+    }
+
+    @Test
+    void nonAdvancingRollKeepsTheNewDaysTransitions()
+    {
+        final Harness h = new Harness().standard();
+        final long t0 = h.now;
+        h.send(Cmd.dayRoll(76, 20261117));
+        // a scheduled transition of the new day, then a roll that does not advance: nothing is cancelled
+        h.send(Cmd.state(12, SYM, SymbolState.AUCTION_CALL, t0 + 30 * MS, t0 + 33 * MS));
+        assertEquals(List.of("CMDREJ corr=77 t=14 r=INVALID_STATE_TRANSITION"), t(h.send(Cmd.dayRoll(77, 20261117))));
+        assertEquals(1, h.m.pending.size());
+        assertEquals(List.of("STATE corr=12 sym=1 rc=7 PRE_OPEN->AUCTION_CALL cause=COMMAND"), t(h.advanceTo(t0 + 40 * MS)));
+    }
+
+    @Test
+    void rollRejectsEveryPendingTransitionFirstAndCancelsItsTimer()
+    {
+        final Harness h = new Harness().standard();
+        final long t0 = h.now;
+        h.send(Cmd.state(10, SYM, SymbolState.AUCTION_CALL, t0 + 10 * MS, t0 + 13 * MS));
+        h.send(Cmd.state(11, Cmd.ALL_SYMBOLS, SymbolState.CLOSED, t0 + 20 * MS, 0));
+        h.send(Cmd.limit(SA, 1, A, SYM, Side.BUY, 9_900, 10));
+        assertEquals(2, h.timersById.size());
+        final List<String> roll = t(h.send(Cmd.dayRoll(77, 20261117)));
+        assertEquals(List.of("CMDREJ corr=10 t=12 r=EXPIRED_TRANSITION", "CMDREJ corr=11 t=12 r=EXPIRED_TRANSITION"),
+            roll.subList(0, 2), roll::toString);
+        assertTrue(roll.get(2).startsWith("ER "), roll::toString); // then the day's expirations, as before
+        assertTrue(roll.contains("DAYROLLED corr=77 date=20261117 n=1"), roll::toString);
+        assertEquals(0, h.m.pending.size());
+        assertEquals(0, h.timersById.size());
+        assertEquals(List.of(), t(h.advanceTo(t0 + DAY)));
+        assertEquals(Codes.PRE_OPEN, h.m.symbols.get(0).state);
+        // a timer entry of a cancelled transition already in the log does nothing
+        assertEquals(List.of(), t(h.apply(new Harness.Entry(null, 1, h.logPosition += 64, h.now))));
+    }
+
+    @Test
+    void pendingTransitionWithItsLatestTimeSurvivesASnapshot()
+    {
+        final Harness h = new Harness().standard();
+        final long t0 = h.now;
+        h.send(Cmd.state(10, SYM, SymbolState.AUCTION_CALL, t0 + MS, t0 + 2 * MS));
+        h.send(Cmd.state(11, SYM, SymbolState.HALTED, t0 + 5 * MS, 0));
+        final Harness r = h.restoreCopy();
+        assertArrayEquals(Harness.snapshot(h.m), Harness.snapshot(r.m));
+        assertEquals(t0 + 2 * MS, r.m.pending.get(0).latestTimeNs);
+        assertEquals(0, r.m.pending.get(1).latestTimeNs);
+        // the restored machine applies the rule: 10 fires late and is rejected, 11 has no limit
+        r.now = t0 + 3 * MS;
+        assertEquals(List.of("CMDREJ corr=10 t=12 r=EXPIRED_TRANSITION"), t(r.advanceTo(r.now)));
+        r.now = t0 + DAY;
+        assertEquals(List.of("STATE corr=11 sym=1 rc=7 CONTINUOUS->HALTED cause=COMMAND"), t(r.advanceTo(r.now)));
     }
 
     @Test

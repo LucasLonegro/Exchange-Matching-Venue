@@ -20,6 +20,7 @@ import io.lmb.sbe.MassCancelScope;
 import io.lmb.sbe.MessageHeaderEncoder;
 import io.lmb.sbe.OrdStatus;
 import io.lmb.sbe.OrdType;
+import io.lmb.sbe.PositionCarriedEncoder;
 import io.lmb.sbe.ReferencePriceAppliedEncoder;
 import io.lmb.sbe.RejectReason;
 import io.lmb.sbe.RiskLimitAppliedEncoder;
@@ -56,6 +57,7 @@ final class EventWriter
     private final CommandRejectedEncoder rejected = new CommandRejectedEncoder();
     private final DayRolledEncoder dayRolled = new DayRolledEncoder();
     private final ClosingPriceEncoder closingPrice = new ClosingPriceEncoder();
+    private final PositionCarriedEncoder positionCarried = new PositionCarriedEncoder();
     private final CommandAppliedEncoder applied = new CommandAppliedEncoder();
 
     final HashChain chain = new HashChain();
@@ -279,7 +281,10 @@ final class EventWriter
             .putTicker(s.ticker, 0)
             .state(state(s.state))
             .volatilityAuctionNs(s.volatilityAuctionNs) // band-stp
-            .dynamicBandBps(s.dynamicBandBps);
+            .dynamicBandBps(s.dynamicBandBps)
+            .lastClosePrice(s.lastClosePx)
+            .lastCloseTradingDate(s.lastCloseDate & 0xFFFF_FFFFL)
+            .lastCloseSource(s.lastCloseSource < 0 ? ClosePriceSource.NULL_VAL : ClosePriceSource.get(s.lastCloseSource));
         publish(HDR + SymbolDefinedEncoder.BLOCK_LENGTH);
     }
 
@@ -299,7 +304,17 @@ final class EventWriter
         publish(HDR + DayRolledEncoder.BLOCK_LENGTH);
     }
 
-    /** Ends the log entry: CommandApplied with the new chain hash. Not itself hashed. */
+    void positionCarried(final int tradingDate, final int firmId, final int symbolId, final long netPosition)
+    {
+        positionCarried.wrapAndApplyHeader(buf, 0, header);
+        eventHeader(positionCarried.eventHeader());
+        positionCarried.netPosition(netPosition)
+            .tradingDate(tradingDate)
+            .firmId(firmId & 0xFFFF_FFFFL)
+            .symbolId(symbolId & 0xFFFF_FFFFL);
+        publish(HDR + PositionCarriedEncoder.BLOCK_LENGTH);
+    }
+
     void closingPrice(final Symbol s, final int tradingDate)
     {
         closingPrice.wrapAndApplyHeader(buf, 0, header);
@@ -312,6 +327,7 @@ final class EventWriter
         publish(HDR + ClosingPriceEncoder.BLOCK_LENGTH);
     }
 
+    /** Ends the log entry: CommandApplied with the new chain hash. Not itself hashed. */
     void commandApplied(final int templateId)
     {
         final int count = eventIdx;

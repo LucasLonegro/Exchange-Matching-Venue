@@ -89,6 +89,23 @@ public final class CommandTracker
         return false;
     }
 
+    /**
+     * The earliest effective time of a still-active timer command (effectiveNs > 0) on the shard that is due after
+     * afterNs, or Long.MAX_VALUE if none (afterNs = Long.MIN_VALUE: any active timer command).
+     */
+    public long nextActiveTimer(final int shardId, final long afterNs)
+    {
+        long next = Long.MAX_VALUE;
+        for (final TrackedCommand c : unresolved.values())
+        {
+            if (c.status.active() && c.shardId == shardId && c.effectiveNs > 0 && c.effectiveNs > afterNs)
+            {
+                next = Math.min(next, c.effectiveNs);
+            }
+        }
+        return next;
+    }
+
     /** Most recent unresolved command for the key, or null. */
     public TrackedCommand latest(final String key)
     {

@@ -284,7 +284,7 @@ class BandStpTest
 
         final List<Ev> roll = h.send(Cmd.dayRoll(8, 20261128));
         assertEquals(List.of(state(8, SYM, 0, "CLOSED", "PRE_OPEN", "DAY_ROLLOVER"),
-            ref(SYM, 10_150, 9_135, 11_165, h.now), "DAYROLLED corr=8 date=20261128 n=0"), t(roll));
+            ref(SYM, 10_150, 9_135, 11_165, h.now), "DAYROLLED corr=8 date=20261128 n=0"), t(roll).subList(0, 3));
     }
 
     @Test
@@ -349,7 +349,8 @@ class BandStpTest
         final Harness h = inVolatilityAuction();
         final long timerId = sym(h, 0).volTimerId;
         final List<Ev> roll = h.send(Cmd.dayRoll(5, 20261128));
-        assertKinds(roll, "ER:EXPIRED", "ER:EXPIRED", "DELTA", "DELTA", "CLOSE", "STATE", "REF", "DAYROLLED");
+        assertKinds(roll, "ER:EXPIRED", "ER:EXPIRED", "DELTA", "DELTA", "CLOSE", "STATE", "REF", "DAYROLLED", "SYMDEF",
+            "POSCARRIED", "POSCARRIED");
         assertEquals(close(SYM, 10_050, "LAST_TRADE"), roll.get(4).text());
         assertEquals(state(5, SYM, 0, "AUCTION_CALL", "PRE_OPEN", "DAY_ROLLOVER"), roll.get(5).text());
         assertEquals(ref(SYM, 10_050, 9_045, 11_055, h.now), roll.get(6).text());

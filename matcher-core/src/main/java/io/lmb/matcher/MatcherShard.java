@@ -219,7 +219,16 @@ public final class MatcherShard implements ShardStateMachine
             }
             if (p != null)
             {
-                applyStateCommand(p.symbolId, p.targetState, p.correlationId, p.reasonCode);
+                // A transition whose timer fires after its latestTimeNs (the shard was down past it) is stale:
+                // it never applies. The rule uses the timer's cluster timestamp, so it replays identically.
+                if (p.latestTimeNs != 0 && timestampNs > p.latestTimeNs)
+                {
+                    ew.commandRejected(p.correlationId, SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.EXPIRED_TRANSITION);
+                }
+                else
+                {
+                    applyStateCommand(p.symbolId, p.targetState, p.correlationId, p.reasonCode);
+                }
             }
             else
             {
@@ -1164,8 +1173,14 @@ public final class MatcherShard implements ShardStateMachine
         }
         if (eff > 0)
         {
+            final long latest = d.latestTimeNs();
+            if (latest != 0 && latest < eff)
+            {
+                ew.commandRejected(corr, SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.MALFORMED);
+                return;
+            }
             final long timerId = ++timerSeq;
-            pending.add(new PendingTransition(timerId, corr, symbolId, reasonCode, (byte)targetRaw, eff));
+            pending.add(new PendingTransition(timerId, corr, symbolId, reasonCode, (byte)targetRaw, eff, latest));
             timers.schedule(timerId, eff);
             return;
         }
@@ -1306,6 +1321,7 @@ public final class MatcherShard implements ShardStateMachine
         }
         final int closingDate = tradingDate;
         tradingDate = d.tradingDate();
+        cancelPendingTransitions();
         int expired = 0;
         Order o = allOrders.head;
         while (o != null)
@@ -1355,7 +1371,51 @@ public final class MatcherShard implements ShardStateMachine
             }
             rollDayCycle(s, now);
         }
-        ew.dayRolled(corr, d.tradingDate(), expired);
+        ew.dayRolled(corr, tradingDate, expired);
+        emitDayStartHeader(corr);
+    }
+
+    /**
+     * An advancing roll cancels every scheduled SymbolStateCommand still pending: it belongs to the closing day. Each
+     * gets CommandRejected(EXPIRED_TRANSITION) here, first in the roll's batch (before the expirations), so the
+     * sender resolves it at the roll; its timer is cancelled (a copy already in the log finds no pending transition
+     * and does nothing). The matcher's own volatility timers are cleared per symbol below.
+     */
+    private void cancelPendingTransitions()
+    {
+        for (int i = 0; i < pending.size(); i++)
+        {
+            final PendingTransition p = pending.get(i);
+            timers.cancel(p.timerId);
+            ew.commandRejected(p.correlationId, SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.EXPIRED_TRANSITION);
+        }
+        pending.clear();
+    }
+
+    /**
+     * The day-start header, right after DayRolled in the same entry: the current definition of every non-removed
+     * symbol (all PRE_OPEN, books empty), then every non-zero carried position, so a consumer starting at the day
+     * start needs nothing older. Positions on REMOVED symbols are included (they count again if it is re-created).
+     * Each event is handed to the sink on its own: there is no per-entry buffer to overflow.
+     */
+    private void emitDayStartHeader(final long corr)
+    {
+        for (int i = 0; i < symbols.size(); i++)
+        {
+            final Symbol s = symbols.get(i);
+            if (s.state != REMOVED)
+            {
+                ew.symbolDefined(corr, s);
+            }
+        }
+        for (int i = 0; i < firmSymbols.size(); i++)
+        {
+            final FirmSymbol fs = firmSymbols.get(i);
+            if (fs.netPosition != 0)
+            {
+                ew.positionCarried(tradingDate, fs.firm.firmId, fs.symbol.symbolId, fs.netPosition);
+            }
+        }
     }
 
     // =====================================================================================
@@ -1404,6 +1464,9 @@ public final class MatcherShard implements ShardStateMachine
             }
         }
         s.hasClose = true;
+        s.lastClosePx = s.closePx;
+        s.lastCloseDate = date;
+        s.lastCloseSource = s.closeSource;
         ew.closingPrice(s, date);
     }
 

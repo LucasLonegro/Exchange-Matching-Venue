@@ -149,9 +149,17 @@ final class Cmd
 
     static byte[] state(final long corr, final long symbol, final SymbolState target, final long effectiveTimeNs)
     {
+        return state(corr, symbol, target, effectiveTimeNs, 0);
+    }
+
+    /** A scheduled transition that may apply until latestTimeNs (0 = no limit). */
+    static byte[] state(final long corr, final long symbol, final SymbolState target, final long effectiveTimeNs,
+        final long latestTimeNs)
+    {
         final UnsafeBuffer b = buf();
         new SymbolStateCommandEncoder().wrapAndApplyHeader(b, 0, H)
-            .correlationId(corr).effectiveTimeNs(effectiveTimeNs).symbolId(symbol).reasonCode(7).targetState(target);
+            .correlationId(corr).effectiveTimeNs(effectiveTimeNs).latestTimeNs(latestTimeNs).symbolId(symbol).reasonCode(7)
+            .targetState(target);
         return bytes(b, SymbolStateCommandEncoder.BLOCK_LENGTH);
     }
 

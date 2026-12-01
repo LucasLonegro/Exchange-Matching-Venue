@@ -49,7 +49,7 @@ public final class FeedPublisher implements AutoCloseable
         }
     }
 
-    private final long sessionId;
+    private long sessionId;
     private final int feedId;
     private final int maxDatagram;
     private final long heartbeatIntervalNs;
@@ -95,6 +95,12 @@ public final class FeedPublisher implements AutoCloseable
     void dropFilter(final int channel, final LongPredicate filter)
     {
         (channel == MdWire.CHANNEL_INCREMENTAL ? incremental : snapshot).dropFilter = filter;
+    }
+
+    /** Packet header sessionId from now on (diagnostic: the newest session among the shards). Publisher thread. */
+    public void sessionId(final long sessionId)
+    {
+        this.sessionId = sessionId;
     }
 
     public boolean hasSnapshotChannel()

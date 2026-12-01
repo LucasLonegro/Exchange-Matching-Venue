@@ -1,0 +1,9 @@
+# Hosted profile: brings back LMB units that gave up overnight (deploy/hosted/bin/lmb-revive).
+[Unit]
+Description=LMB hosted: revive failed LMB units before pre-open
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lmb/current/deploy/hosted/bin/lmb-revive
+TimeoutStartSec=1500
+SyslogIdentifier=lmb-revive

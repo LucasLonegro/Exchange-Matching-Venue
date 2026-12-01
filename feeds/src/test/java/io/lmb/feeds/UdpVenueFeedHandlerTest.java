@@ -87,7 +87,7 @@ class UdpVenueFeedHandlerTest
     void providerIsDiscoveredByName()
     {
         final VenueFeedHandler.Context ctx = new VenueFeedHandler.Context(
-            ConfigTest.topology("lmb.consolidator.0.feedBasePort", "35020"), 0, new SymbolDirectory(List.of()), 3,
+            ConfigTest.topology("lmb.consolidator.0.feedBasePort", "25020"), 0, new SymbolDirectory(List.of()), 3,
             new TestFeeds.ManualClock(0));
         try (VenueFeedHandler h = VenueFeedHandler.load(FeedsConfig.DEFAULT_HANDLER, ctx))
         {

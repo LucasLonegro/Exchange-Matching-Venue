@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Hosted profile, every day in December (lmb-hosted-calendar-check.timer): fails loudly (unit failed, error in
+# the journal) while next year has no calendar override loaded, i.e. `lmb-calendar holidays --year <next>`
+# was not run (docs/operations.md 4.9). Token: LMB_CONTROLPLANE_TOKEN_FILE (an operator token).
+set -euo pipefail
+CAL="${LMB_CALENDAR:-/opt/lmb/current/scripts/lmb-calendar}"
+next=$(( $(date +%Y) + 1 ))
+out=$("$CAL" list --year "$next")
+if [ -z "$out" ]; then
+  echo "<3>no trading calendar overrides for $next: run 'lmb-calendar holidays --year $next' (docs/operations.md 4.9)"
+  exit 1
+fi
+echo "calendar $next: $(printf '%s\n' "$out" | wc -l) overrides loaded"

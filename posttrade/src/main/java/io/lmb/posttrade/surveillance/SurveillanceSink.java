@@ -3,6 +3,7 @@ package io.lmb.posttrade.surveillance;
 import io.lmb.common.Events;
 import io.lmb.posttrade.PostTradeMetrics;
 import io.lmb.api.PostTradeSink;
+import io.lmb.sbe.DayRolledDecoder;
 import io.lmb.sbe.ExecutionReportDecoder;
 import io.lmb.sbe.MessageHeaderDecoder;
 import io.lmb.sbe.TradeDecoder;
@@ -12,7 +13,10 @@ import org.agrona.DirectBuffer;
  * Surveillance feed: every ExecutionReport (all exec types, rejects included) and every Trade as one JSON object
  * per event, written to a {@link SurveillanceOutput} (Kafka topic, or a JSON-lines file locally). Other events
  * only advance the cursor. Every record starts with {@code {"shard":S,"eventSeq":N,"type":...}};
- * (shard, eventSeq) identifies the record, so consumers can drop duplicates.
+ * (shard, eventSeq) identifies the record, so consumers can drop duplicates. Events no longer retained when read
+ * leave one {@code {"shard":S,"eventSeq":first-1,"type":"Gap","fromSeq":last+1,"toSeq":first-1}} record (its
+ * eventSeq is one of the lost events, so it is unique and moves the file cursor). DayRolled is handed to
+ * {@link SurveillanceOutput#dayRolled} (the file output starts the day's file).
  */
 public final class SurveillanceSink implements PostTradeSink
 {
@@ -22,6 +26,7 @@ public final class SurveillanceSink implements PostTradeSink
     private final MessageHeaderDecoder header = new MessageHeaderDecoder();
     private final ExecutionReportDecoder report = new ExecutionReportDecoder();
     private final TradeDecoder trade = new TradeDecoder();
+    private final DayRolledDecoder rolled = new DayRolledDecoder();
     private final StringBuilder sb = new StringBuilder(512);
     private boolean dirty;
     private long nextFlushMs;
@@ -67,12 +72,28 @@ public final class SurveillanceSink implements PostTradeSink
         }
         else
         {
+            if (templateId == DayRolledDecoder.TEMPLATE_ID)
+            {
+                rolled.wrapAndApplyHeader(buffer, offset, header);
+                output.dayRolled(shardId, eventSeq, rolled.tradingDate());
+            }
             output.skip(shardId, eventSeq);
             return;
         }
         sb.append('}');
         output.write(shardId, eventSeq, sb);
         metrics.surveillanceRecords.incrementAndGet();
+        dirty = true;
+    }
+
+    @Override
+    public void onGap(final int shardId, final long lastEventSeq, final long firstEventSeq) throws Exception
+    {
+        sb.setLength(0);
+        sb.append("{\"shard\":").append(shardId).append(",\"eventSeq\":").append(firstEventSeq - 1)
+            .append(",\"type\":\"Gap\",\"fromSeq\":").append(lastEventSeq + 1)
+            .append(",\"toSeq\":").append(firstEventSeq - 1).append('}');
+        output.write(shardId, firstEventSeq - 1, sb);
         dirty = true;
     }
 

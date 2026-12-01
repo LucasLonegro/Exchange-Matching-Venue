@@ -12,6 +12,7 @@ import io.lmb.gateway.GatewayConfig;
 import io.lmb.sbe.BooleanType;
 import io.lmb.sbe.CancelOrderEncoder;
 import io.lmb.sbe.CancelReason;
+import io.lmb.sbe.DayRolledDecoder;
 import io.lmb.sbe.ExecType;
 import io.lmb.sbe.ExecutionReportDecoder;
 import io.lmb.sbe.ExecutionReportEncoder;
@@ -141,6 +142,7 @@ public final class GatewayCore implements Agent
     private final MassCancelDoneDecoder mcdDecoder = new MassCancelDoneDecoder();
     private final SymbolStateChangedDecoder sscDecoder = new SymbolStateChangedDecoder();
     private final SymbolDefinedDecoder sdDecoder = new SymbolDefinedDecoder();
+    private final DayRolledDecoder dayRolledDecoder = new DayRolledDecoder();
     private final MessageHeaderEncoder headerEncoder = new MessageHeaderEncoder();
     private final NewOrderEncoder newOrderEncoder = new NewOrderEncoder();
     private final CancelOrderEncoder cancelEncoder = new CancelOrderEncoder();
@@ -298,11 +300,10 @@ public final class GatewayCore implements Agent
     {
         try
         {
-            final long from = cfg.streamFromStart ? 0 : VenueClients.LATEST;
             for (final ShardChannel ch : shards)
             {
                 ch.commands = venue.commandClient(ch.shardId);
-                ch.live = venue.eventStream(ch.shardId, from);
+                ch.live = venue.eventStream(ch.shardId, cfg.streamStart);
                 ch.connected = ch.commands.isConnected();
             }
             for (final Poller p : pollers)
@@ -523,7 +524,7 @@ public final class GatewayCore implements Agent
         final boolean ownCursors = known && req.resumeFromOwnCursors && req.resumeShards == null;
         for (int sh = 0; sh < shards.length; sh++)
         {
-            final long liveEdge = shards[sh].live.lastEventSeq();
+            final long liveEdge = liveEdge(sh);
             s.possDupUpTo[sh] = 0;
             s.catchingUp[sh] = false;
             if (!ownCursors)
@@ -545,7 +546,7 @@ public final class GatewayCore implements Agent
                     continue;
                 }
                 final long from = Math.max(0, req.resumeSeqs[i]);
-                final long liveEdge = shards[sh].live.lastEventSeq();
+                final long liveEdge = liveEdge(sh);
                 if (from < liveEdge)
                 {
                     s.possDupUpTo[sh] = liveEdge;
@@ -608,7 +609,7 @@ public final class GatewayCore implements Agent
             }
             else
             {
-                s.cursor[sh] = Math.max(s.cursor[sh], shards[sh].live.lastEventSeq());
+                s.cursor[sh] = Math.max(s.cursor[sh], liveEdge(sh));
             }
         }
         s.outlet = null;
@@ -1130,11 +1131,49 @@ public final class GatewayCore implements Agent
         ch.connected = connected;
         work += flush(ch, now);
         final int n = ch.live.poll(liveHandlers[ch.shardId], LIVE_POLL_LIMIT);
-        if (!ch.drained && n < LIVE_POLL_LIMIT && ch.live.isConnected())
+        if (n == 0 && ch.live.isTooOld())
+        {
+            return work + reopenLiveAtDayStart(ch, now);
+        }
+        // a start the member resolves (DAY_START, ...) reads as negative until it is resolved
+        if (!ch.drained && n < LIVE_POLL_LIMIT && ch.live.isConnected() && ch.live.lastEventSeq() >= 0)
         {
             ch.drained = true;
         }
         return work + n;
+    }
+
+    /**
+     * The live reader's position is no longer retained (gateway stopped or partitioned longer than retention):
+     * reopen at the day start, drop the shard's order cache (its days are gone) and wait for the catch-up again
+     * before accepting logons. Sessions' cursors behind the new start are clamped by their catch-up readers.
+     */
+    private int reopenLiveAtDayStart(final ShardChannel ch, final long now)
+    {
+        final long last = ch.live.lastEventSeq();
+        final long first = ch.live.firstRetainedSeq();
+        ch.live.close();
+        ch.live = venue.eventStream(ch.shardId, VenueClients.DAY_START);
+        ch.tooOldReopens++;
+        final int dropped = orderCache.dropShard(ch.shardId);
+        metrics.orderCacheKeys(orderCache.size());
+        metrics.streamTooOld();
+        LOG.warn("shard {} live stream: events after {} are no longer retained (first retained {}); events in between "
+            + "are lost to this gateway; reopened at the day start, {} order cache keys dropped, not ready until caught up",
+            ch.shardId, last, first, dropped);
+        ch.drained = false;
+        if (ready)
+        {
+            ready = false;
+            startNs = now;
+        }
+        return 1;
+    }
+
+    /** Live edge of a shard for cursors: 0 while the live reader's start is not resolved yet. */
+    private long liveEdge(final int shard)
+    {
+        return Math.max(0, shards[shard].live.lastEventSeq());
     }
 
     /** After a reconnect every sent command may have been lost with the old leader: resend them all. */
@@ -1281,7 +1320,7 @@ public final class GatewayCore implements Agent
                 case ExecutionReportDecoder.TEMPLATE_ID ->
                 {
                     erDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder);
-                    orderCache.onReport(erDecoder, buffer, offset, length);
+                    orderCache.onReport(ch.shardId, erDecoder, buffer, offset, length);
                     onReportForInFlight(ch, erDecoder);
                     deliverLive(ch, erDecoder.sessionId(), buffer, offset, length);
                 }
@@ -1299,6 +1338,17 @@ public final class GatewayCore implements Agent
                 {
                     sscDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder);
                     symbolStates.put((int)sscDecoder.symbolId(), sscDecoder.newState().name());
+                }
+                case DayRolledDecoder.TEMPLATE_ID ->
+                {
+                    // Every order of the day expired with it: its cache entries (and clOrdIds) are dead. Sessions,
+                    // symbols (the header's SymbolDefined events are upserts) and in-flight commands stay.
+                    final int dropped = orderCache.dropShard(ch.shardId);
+                    metrics.dayRolled();
+                    metrics.orderCacheKeys(orderCache.size());
+                    LOG.info("shard {} rolled to trading date {} at eventSeq {}: {} order cache keys dropped", ch.shardId,
+                        dayRolledDecoder.wrapAndApplyHeader(buffer, offset, headerDecoder).tradingDate(),
+                        Events.eventSeq(buffer, offset), dropped);
                 }
                 case SymbolDefinedDecoder.TEMPLATE_ID ->
                 {
@@ -1481,6 +1531,40 @@ public final class GatewayCore implements Agent
         }
     }
 
+    /**
+     * A resume (or slow-consumer) cursor whose next events are purged: continue from the first retained event,
+     * PossResend/poss_dup semantics unchanged, and tell the client which range it lost (gRPC SessionReject
+     * INVALID_FIELD, FIX BusinessMessageReject) so it can query its orders.
+     */
+    private void clampCatchup(final CatchupHandler h)
+    {
+        final SessionState s = h.s;
+        final long wanted = s.cursor[h.shard];
+        final long first = h.reader.firstRetainedSeq();
+        h.closeReader();
+        final long clamped;
+        if (first > wanted + 1)
+        {
+            clamped = first - 1;
+            s.cursor[h.shard] = clamped;
+        }
+        else
+        {
+            // first retained seq unknown: let the member resolve EARLIEST; the cursor drops nothing newer
+            h.reader = venue.eventStream(h.shard, VenueClients.EARLIEST);
+            clamped = wanted;
+        }
+        metrics.resumeClamped();
+        LOG.warn("session {} shard {}: events after {} are no longer retained; replaying from {}", s.sessionId, h.shard,
+            wanted, clamped);
+        if (s.outlet != null)
+        {
+            s.outlet.sendReject(Reject.INVALID_FIELD, 0, 0, "resume from shard " + h.shard + " event " + wanted
+                + ": events " + (wanted + 1) + ".." + clamped + " are no longer retained; replaying from event " + clamped
+                + "; query your orders");
+        }
+    }
+
     private int pollCatchups(final long now)
     {
         if (catchups.isEmpty())
@@ -1517,13 +1601,19 @@ public final class GatewayCore implements Agent
             h.failed = false;
             final int n = h.reader.poll(h, CATCHUP_POLL_LIMIT);
             work += n;
+            if (n == 0 && h.reader.isTooOld())
+            {
+                clampCatchup(h);
+                work++;
+                continue;
+            }
             if (h.failed)
             {
                 h.closeReader(); // reopen from the cursor once the transport drains
                 continue;
             }
-            final long liveEdge = shards[h.shard].live.lastEventSeq();
-            if (h.reader.lastEventSeq() >= liveEdge)
+            final long liveEdge = liveEdge(h.shard);
+            if (h.reader.lastEventSeq() >= liveEdge && h.reader.lastEventSeq() >= 0)
             {
                 s.cursor[h.shard] = Math.max(s.cursor[h.shard], h.reader.lastEventSeq());
                 h.closeReader();
@@ -1545,6 +1635,7 @@ public final class GatewayCore implements Agent
         {
             work += checkInFlight(ch, now);
         }
+        metrics.orderCacheKeys(orderCache.size());
         if (!ready)
         {
             boolean drained = true;

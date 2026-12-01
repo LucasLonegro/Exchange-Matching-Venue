@@ -123,6 +123,19 @@ final class TestSupport
         return c;
     }
 
+    /** A New York calendar (the venue's default is Paris): 07:00, 09:25, 09:30, 15:55, 16:00, roll 18:00. */
+    static ControlPlaneConfig newYork(final ControlPlaneConfig c)
+    {
+        c.calendarZone = "America/New_York";
+        c.calPreOpen = "07:00";
+        c.calOpenAuction = "09:25";
+        c.calContinuous = "09:30";
+        c.calCloseAuction = "15:55";
+        c.calClose = "16:00";
+        c.calDayRoll = "18:00";
+        return c;
+    }
+
     /** Clock driven by the venue's simulated time (wall and monotonic). */
     static Clock venueClock(final InMemoryVenue venue)
     {

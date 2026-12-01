@@ -483,7 +483,9 @@ fi
 
 # ---- start ------------------------------------------------------------------------------------------------------
 preflight
-mkdir -p "$LMB_LOG_DIR" "$LMB_PID_DIR" "$LMB_CMD_DIR" "$LMB_SHM_DIR"
+# The control planes share one H2 file database (AUTO_SERVER): created here, H2 in two JVMs races to create
+# its directory on a fresh data dir ("a file with this name already exists") and one of them fails.
+mkdir -p "$LMB_LOG_DIR" "$LMB_PID_DIR" "$LMB_CMD_DIR" "$LMB_SHM_DIR" "$LMB_DATA/controlplane"
 rm -f "$LMB_CMD_DIR"/*.sh "$LMB_PID_DIR"/*.pid "$LMB_RUN_DIR/start-order"
 generate_run_config "$LMB_RUN_DIR"
 topo_load "$LMB_TOPO_FILE"

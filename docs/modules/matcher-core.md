@@ -38,8 +38,8 @@ Every entry ends with exactly one `CommandApplied`. "Deltas" means the BookDelta
 | RiskLimitUpdate | `RiskLimitApplied` |
 | State transition (per symbol) | [uncross: `Trade`, `ER` buy, `ER` sell per match; deltas; `AuctionUpdate(isFinal=TRUE)`]; [`ReferencePriceApplied` if a volatility auction ends in CONTINUOUS and the uncross traded]; `SymbolStateChanged`; then for CLOSED `ER(EXPIRED, END_OF_DAY)` per order, for REMOVED `ER(CANCELED, SYMBOL_REMOVED)` per order, then deltas, then for CLOSED `ClosingPrice`; for entering AUCTION_CALL (including the AUCTION_CALL->AUCTION_CALL takeover) an indicative |
 | Market-wide state command | the above per eligible symbol, in symbol definition order |
-| DayRollover | `ER(EXPIRED, END_OF_DAY)` per order (orderId order); deltas; per non-removed symbol in definition order: [`ClosingPrice` if its close is not current], [`SymbolStateChanged` ->PRE_OPEN if not already PRE_OPEN (reasonCode 0, correlationId of the DayRollover, `DAY_ROLLOVER`)], [`ReferencePriceApplied` if the close is a price]; `DayRolled` |
-| Scheduled transition (timer) | as a state transition; `CommandApplied.commandTemplateId = 0` |
+| DayRollover | `CommandRejected(EXPIRED_TRANSITION)` per pending scheduled transition (timer id order); `ER(EXPIRED, END_OF_DAY)` per order (orderId order); deltas; per non-removed symbol in definition order: [`ClosingPrice` if its close is not current], [`SymbolStateChanged` ->PRE_OPEN if not already PRE_OPEN (reasonCode 0, correlationId of the DayRollover, `DAY_ROLLOVER`)], [`ReferencePriceApplied` if the close is a price]; `DayRolled`; header: `SymbolDefined` per non-removed symbol (definition order), `PositionCarried` per non-zero firm-symbol position (creation order) |
+| Scheduled transition (timer) | as a state transition, or `CommandRejected(EXPIRED_TRANSITION)` (corr of the command) if it fires after its `latestTimeNs`; `CommandApplied.commandTemplateId = 0` |
 | Volatility timer | the AUCTION_CALL->CONTINUOUS transition (`VOLATILITY_AUCTION_END`, corr 0); nothing if superseded |
 | Malformed / unknown template | `CommandRejected(MALFORMED)` |
 | possResend duplicate, stale ReferencePrice, scheduling a transition, unknown or superseded timer | nothing but `CommandApplied` |
@@ -76,7 +76,14 @@ delta. Multi-order operations (mass cancel, expiry, uncross) emit their reports 
   ClosingPrice (the day being closed).
 - `SELF_TRADE` cancel: `ER(CANCELED)` of the incoming order (new or replaced), its own `clOrdId`, gatewayInTsNs
   of the request.
-- `SymbolDefined` echoes `dynamicBandBps` and `volatilityAuctionNs`.
+- `SymbolDefined` echoes `dynamicBandBps` and `volatilityAuctionNs`, and the symbol's last `ClosingPrice` (any day):
+  `lastClosePrice`, `lastCloseTradingDate`, `lastCloseSource`; null / 0 / `NULL_VAL` when it emitted none since its
+  (re-)creation. A close with source `NONE` is carried as such (price null, date set). In the day-start header it is
+  written by the same writer from the symbol's current fields: state `PRE_OPEN`, correlationId of the DayRollover, and
+  the close the roll just emitted (every non-removed symbol gets a `ClosingPrice` at every roll, so the header's
+  `lastCloseTradingDate` is always the day just closed; a symbol halted all day carries the older price with source
+  `PREVIOUS_CLOSE`). A reader starting at the day start therefore has yesterday's close without older events.
+- `PositionCarried`: `tradingDate` = the new date (the `DayRolled`'s), `netPosition` signed (long positive).
 
 ## Decisions on details the contract leaves open
 
@@ -126,9 +133,17 @@ delta. Multi-order operations (mass cancel, expiry, uncross) emit their reports 
   book is uncrossed first, exactly like an auction, with `AuctionUpdate(isFinal=TRUE)`.
 - **Market-wide state command** (symbolId null): applies to each non-removed symbol for which the
   transition is allowed; others are skipped silently.
-- **Scheduled transitions**: validated (symbol known) when scheduled, applied (and the transition
-  checked) when the timer fires. Timer correlation ids are a dense counter from 1 owned by the machine.
-  Pending transitions survive DayRollover. They are in the snapshot; `onSnapshotLoaded` does **not**
+- **Scheduled transitions**: validated (symbol known; `latestTimeNs` 0 or >= `effectiveTimeNs`, else
+  MALFORMED) when scheduled, applied (and the transition checked) when the timer fires. Timer correlation ids
+  are a dense counter from 1 owned by the machine. A timer firing after the command's `latestTimeNs` (its
+  cluster timestamp > latestTimeNs; 0 = no limit) does not apply: `CommandRejected(EXPIRED_TRANSITION)`. This is
+  what stops a timer held by a stopped shard from opening a stale day at restart; it uses the logged timer
+  timestamp, so replay is identical. `latestTimeNs` is ignored on an immediate command.
+- **An advancing DayRollover cancels every pending scheduled transition** (they belong to the closing day): one
+  `CommandRejected(EXPIRED_TRANSITION)` each, emitted at the roll, first in its batch, and the timer cancelled (a
+  firing already in the log finds nothing pending and does nothing). A rejected (non-advancing) roll cancels
+  nothing. Volatility timers are not affected by this rule (the roll clears them per symbol). Pending
+  transitions, with `latestTimeNs`, are in the snapshot; `onSnapshotLoaded` does **not**
   re-schedule them (Aeron Cluster restores its timers). A host whose scheduler does not persist timers
   calls `MatcherShard.rescheduleTimers()` after loading (it also re-schedules running volatility timers).
 - **Volatility timers** share the timer id counter with scheduled transitions. A superseded one (the
@@ -138,7 +153,13 @@ delta. Multi-order operations (mass cancel, expiry, uncross) emit their reports 
   intrusive per-firm/session/firm-symbol/symbol lists (O(k)); GATEWAY scans all live orders.
 - **DayRollover** resets open quantities and traded notional, keeps net positions, and leaves REMOVED
   symbols alone. A fresh re-creation of a REMOVED symbol resets its day-cycle fields (last trade, close,
-  previous close); positions of firms on it carry.
+  previous close, last close); positions of firms on it carry. The last close (price, date, source) is set by every
+  `ClosingPrice` and is in the snapshot (day-cycle section).
+- **Day-start header** (`emitDayStartHeader`): after `DayRolled`, a plain walk of the symbol list and of the
+  firm-symbol list (creation order, the snapshot keeps it), so a restored machine emits the same bytes. Positions on
+  REMOVED symbols are included. No allocation (index loops over the lists; tested: a roll of 500 symbols and 3,000
+  positions allocates under 16 bytes per symbol; measured about 1 KB in total). No batch limit to enforce:
+  `EventWriter` hands each event (at most 512 bytes) to the sink separately.
 - **DayRollover is idempotent per trading date**: a roll whose `tradingDate` is not greater than the last
   applied one (a resend, or a stale roll) is `CommandRejected(INVALID_STATE_TRANSITION)` and changes nothing.
   The last trading date is in the snapshot.
@@ -158,7 +179,7 @@ delta. Multi-order operations (mass cancel, expiry, uncross) emit their reports 
 - Snapshot: hand-written little-endian format with CRC32 (see `SnapshotCodec`), canonical order (no
   dependence on hash layout, pool indices or configured sizes), chunked at `SnapshotSink.MAX_CHUNK_LENGTH`.
   Only the current format version is read. Besides books, orders and risk it holds the trading date, per-symbol
-  collar fields and volatility timer (id, deadline), and a trailing day-cycle section (lastTradePx, closePx, prevClosePx, closeSource, tradedToday/hasClose).
+  collar fields and volatility timer (id, deadline), pending transitions with their `latestTimeNs`, and a trailing day-cycle section (lastTradePx, closePx, prevClosePx, closeSource, tradedToday/hasClose).
   Restore validates structure, checksum and recomputed risk usage, and rebuilds the volatility timer map.
 
 ## Tests
@@ -172,7 +193,18 @@ pending volatility timer, dyn=0 never interrupts). `DifferentialTest`: event-by-
 equality with a deliberately simple `ReferenceMatcher` (models STP, the close, carried positions and the
 band published by definitions; not the collar). `BandStpTest`: collar, volatility auction and every
 interaction rule, STP, band published by SymbolDefinition. `DayCycleTest`: carried positions, every
-close source, next reference and stale rule, snapshots across a roll.
+close source, next reference and stale rule, snapshots across a roll. `DayStartHeaderTest`: header content and order
+(halted and removed symbols, long/short/zero positions), rejected roll without header, snapshot then roll gives
+identical bytes and chain hash, a 3,500-event header in one entry without per-symbol allocation; the last close in
+the header (just emitted, auction/last trade/previous close/none, date of the closed day), a halted day keeping the
+older price, re-definitions repeating it, re-creation clearing it, snapshot round-trip. `StreamChecker` also
+checks every header in the randomised runs against the live symbols and the positions rebuilt from the fills, and
+every `SymbolDefined` against the symbol's last `ClosingPrice`; `ReferenceMatcher` models the header (its text, so
+not the last-close fields). `StateAndAuctionTest` also covers `latestTimeNs` (overdue timer rejected, on time /
+within / exactly at the limit applies, 0 = unlimited, malformed window), the roll cancelling pending transitions
+(rejections first, timers cancelled, a non-advancing roll keeps them) and the snapshot round-trip of a pending
+transition with its limit; the random flow gives scheduled commands a limit derived from the deadline, so
+`PropertyTest` and `DifferentialTest` (whose `ReferenceMatcher` models both rules) exercise them.
 
 ## Known gaps
 
@@ -180,3 +212,5 @@ close source, next reference and stale rule, snapshots across a roll.
   orders; not streaming).
 - GATEWAY-scope mass cancel is O(live orders).
 - Notional sums assume firm budgets well below 2^62 cents; no overflow guard on traded notional.
+- Firm-symbols are never dropped (one exists per firm with an accepted order on the symbol, flat or not), so the
+  header walk is O(every (firm, symbol) pair ever ordered) per roll; fine for a student venue.

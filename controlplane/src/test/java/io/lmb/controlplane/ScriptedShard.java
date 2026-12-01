@@ -74,7 +74,7 @@ final class ScriptedShard implements ShardStateMachine
         boolean enabled;
     }
 
-    private record Pending(long correlationId, long symbolId, SymbolState target)
+    private record Pending(long correlationId, long symbolId, SymbolState target, long latestNs)
     {
     }
 
@@ -127,6 +127,10 @@ final class ScriptedShard implements ShardStateMachine
     private final Map<Integer, Long> demand = new HashMap<>();
     private final TreeMap<Long, Pending> pendingTimers = new TreeMap<>();
     private final TreeMap<Long, Integer> volTimers = new TreeMap<>();
+    private boolean down;
+    private final List<Long> heldTimers = new ArrayList<>();
+    /** effectiveTimeNs -> latestTimeNs of the scheduled commands received. */
+    private final Map<Long, Long> latestByEffective = new HashMap<>();
     final List<String> received = Collections.synchronizedList(new ArrayList<>());
 
     private final UnsafeBuffer out = new UnsafeBuffer(new byte[256]);
@@ -167,6 +171,27 @@ final class ScriptedShard implements ShardStateMachine
         return tradingDate;
     }
 
+    /**
+     * Process down (use with {@code InMemoryVenue.setAvailable(shard, false)}): timers that come due are held, as a
+     * stopped cluster holds them, and fire on {@link #restart} at the restart time, before any client command.
+     */
+    synchronized void stop()
+    {
+        down = true;
+    }
+
+    synchronized void restart(final long nowNs)
+    {
+        down = false;
+        final List<Long> due = new ArrayList<>(heldTimers);
+        heldTimers.clear();
+        for (final long id : due)
+        {
+            logPosition += 64;
+            onTimer(id, logPosition, nowNs);
+        }
+    }
+
     /** Usage the firm would like to have on this shard; applied at the next RiskLimitUpdate. */
     synchronized void demand(final int firmId, final long notional)
     {
@@ -176,6 +201,12 @@ final class ScriptedShard implements ShardStateMachine
     synchronized List<String> received()
     {
         return new ArrayList<>(received);
+    }
+
+    /** latestTimeNs of the last scheduled command received for that effectiveTimeNs, or null. */
+    synchronized Long latestTimeNs(final long effectiveNs)
+    {
+        return latestByEffective.get(effectiveNs);
     }
 
     long count(final String prefix)
@@ -264,6 +295,11 @@ final class ScriptedShard implements ShardStateMachine
     @Override
     public synchronized void onTimer(final long correlationId, final long logPosition, final long timestampNs)
     {
+        if (down)
+        {
+            heldTimers.add(correlationId);
+            return;
+        }
         begin(logPosition, timestampNs);
         final Integer volSymbol = volTimers.remove(correlationId);
         final Sym vs = volSymbol == null ? null : symbols.get(volSymbol);
@@ -278,7 +314,13 @@ final class ScriptedShard implements ShardStateMachine
             }
         }
         final Pending p = pendingTimers.remove(correlationId);
-        if (p != null)
+        if (p != null && p.latestNs != 0 && timestampNs > p.latestNs)
+        {
+            // as the matcher: a timer firing after its latestTimeNs does not apply
+            received.add("EXPIRED " + (p.symbolId == Commands.ALL_SYMBOLS ? "*" : p.symbolId) + " " + p.target + " @" + timestampNs);
+            reject(p.correlationId, SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.EXPIRED_TRANSITION);
+        }
+        else if (p != null)
         {
             received.add("FIRE " + (p.symbolId == Commands.ALL_SYMBOLS ? "*" : p.symbolId) + " " + p.target + " @" + timestampNs);
             transition(p.correlationId, p.symbolId, p.target);
@@ -326,7 +368,14 @@ final class ScriptedShard implements ShardStateMachine
         if (eff > 0)
         {
             final long timerId = ++nextTimerId;
-            pendingTimers.put(timerId, new Pending(d.correlationId(), symbolId, target));
+            final long latest = d.latestTimeNs();
+            if (latest != 0 && latest < eff)
+            {
+                reject(d.correlationId(), SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.MALFORMED);
+                return;
+            }
+            latestByEffective.put(eff, latest);
+            pendingTimers.put(timerId, new Pending(d.correlationId(), symbolId, target, latest));
             timers.schedule(timerId, eff);
             return;
         }
@@ -378,6 +427,7 @@ final class ScriptedShard implements ShardStateMachine
         final SymbolState prev = s.state;
         endVolatility(s);
         s.state = target;
+        received.add("CHANGED " + s.id + " " + prev + "->" + target + " date=" + tradingDate);
         final SymbolStateChangedEncoder e = new SymbolStateChangedEncoder().wrapAndApplyHeader(out, 0, headerEnc);
         header(e.eventHeader());
         e.correlationId(corr).symbolId(s.id).reasonCode(0).previousState(prev).newState(target).cause(cause);
@@ -440,6 +490,23 @@ final class ScriptedShard implements ShardStateMachine
 
     private void roll(final DayRolloverDecoder d)
     {
+        if (d.tradingDate() <= tradingDate)
+        {
+            // as the matcher: a roll that does not advance the trading date is rejected (idempotent resend)
+            received.add("ROLL-REJECTED " + d.tradingDate());
+            reject(d.correlationId(), DayRolloverDecoder.TEMPLATE_ID, RejectReason.INVALID_STATE_TRANSITION);
+            return;
+        }
+        // as the matcher: an advancing roll cancels the closing day's scheduled transitions first
+        for (final Map.Entry<Long, Pending> t : pendingTimers.entrySet())
+        {
+            final Pending p = t.getValue();
+            received.add("CANCEL " + (p.symbolId == Commands.ALL_SYMBOLS ? "*" : p.symbolId) + " " + p.target);
+            timers.cancel(t.getKey());
+            heldTimers.remove(t.getKey());
+            reject(p.correlationId, SymbolStateCommandDecoder.TEMPLATE_ID, RejectReason.EXPIRED_TRANSITION);
+        }
+        pendingTimers.clear();
         received.add("ROLL " + d.tradingDate());
         tradingDate = d.tradingDate();
         for (final Sym s : symbols.values())

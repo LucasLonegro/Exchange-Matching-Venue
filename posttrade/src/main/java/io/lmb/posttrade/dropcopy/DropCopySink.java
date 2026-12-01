@@ -52,8 +52,11 @@ import java.util.function.IntFunction;
  * After a clean stop, a client resumes exactly after the last report handed to Artio: nothing is sent twice.
  * After a crash the cursors can lag up to one checkpoint interval; reports in that window are sent again with
  * PossResend(97)=Y (every report of an already known client whose event is older than the process start).
- * Logon tag LmbResumeFrom(20010) "shard:eventSeq;..." overrides the stored cursor. A new client starts at the
- * beginning of the retained event stream.
+ * Logon tag LmbResumeFrom(20010) "shard:eventSeq;..." overrides the stored cursor. A new client (cursor 0, no
+ * LmbResumeFrom for the shard) starts at the latest day start ({@link VenueClients#DAY_START}). A cursor before the
+ * retained events is clamped to the earliest retained event (WARN, {@code lmb_posttrade_dropcopy_cursor_clamped});
+ * that catch-up's reports carry PossResend=Y. Clients offline longer than {@code cursorRetentionDays} are pruned
+ * ({@code seen.<compId>}, epoch ms, in the checkpoint).
  *
  * <p>FIX-level ResendRequests within one FIX session are served by Artio from its archive (the engine keeps the
  * session sequence numbers across restarts unless {@code deleteLogsOnStart}).
@@ -69,6 +72,7 @@ public final class DropCopySink implements PostTradeSink
     private final IntFunction<String> tickers;
     private final EnumSet<ExecType> execTypes;
     private final long checkpointIntervalMs;
+    private final long cursorRetentionMs;
     private final PostTradeMetrics metrics;
     private final Path checkpointFile;
 
@@ -90,13 +94,14 @@ public final class DropCopySink implements PostTradeSink
 
     public DropCopySink(
         final DropCopyEngine engine, final VenueClients venue, final IntFunction<String> tickers, final String execTypes,
-        final long checkpointIntervalMs, final PostTradeMetrics metrics)
+        final long checkpointIntervalMs, final int cursorRetentionDays, final PostTradeMetrics metrics)
     {
         this.engine = engine;
         this.venue = venue;
         this.tickers = tickers;
         this.execTypes = parseExecTypes(execTypes);
         this.checkpointIntervalMs = checkpointIntervalMs;
+        this.cursorRetentionMs = cursorRetentionDays <= 0 ? Long.MAX_VALUE : TimeUnit.DAYS.toMillis(cursorRetentionDays);
         this.metrics = metrics;
         this.checkpointFile = engine.baseDir().resolve("dropcopy.ckpt");
     }
@@ -149,8 +154,14 @@ public final class DropCopySink implements PostTradeSink
                 }
             }
         }
+        final long nowMs = System.currentTimeMillis();
+        for (final Client c : clients.values())
+        {
+            final String seen = ckpt.get("seen." + c.compId);
+            c.seenMs = seen == null ? nowMs : Long.parseLong(seen);
+        }
         final boolean clean = ckpt.isEmpty() || "true".equals(ckpt.get("clean"));
-        possResendBeforeNs = clean ? 0 : TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis());
+        possResendBeforeNs = clean ? 0 : TimeUnit.MILLISECONDS.toNanos(nowMs);
         for (final Client c : clients.values())
         {
             c.known = true;
@@ -248,12 +259,22 @@ public final class DropCopySink implements PostTradeSink
         }
         if (c.reader[s] == null)
         {
-            c.reader[s] = venue.eventStream(s, c.cursor[s]);
+            c.reader[s] = venue.eventStream(s, c.cursor[s] == 0 && !c.resumed[s] ? VenueClients.DAY_START : c.cursor[s]);
         }
         catchUpHandler.client = c;
         catchUpHandler.shard = s;
         catchUpHandler.blocked = false;
         final int n = c.reader[s].poll(catchUpHandler, CATCHUP_LIMIT);
+        if (c.reader[s].isTooOld())
+        {
+            clamp(c, s);
+            return n + 1;
+        }
+        if (c.cursor[s] == 0 && !c.resumed[s] && c.reader[s].lastEventSeq() > 0)
+        {
+            c.cursor[s] = c.reader[s].lastEventSeq(); // new client: nothing before the day start is offered
+            dirty = true;
+        }
         if (catchUpHandler.blocked)
         {
             // the reader has consumed past the cursor: reopen it from the cursor after a short pause
@@ -276,7 +297,25 @@ public final class DropCopySink implements PostTradeSink
             c.reader[s] = null;
         }
         c.catchUp[s] = false;
+        c.resend[s] = false;
         LOG.debug("drop copy {}: shard {} live at eventSeq {}", c.compId, s, c.cursor[s]);
+    }
+
+    /** The cursor is before the retained events: continue from the earliest retained one (the gap is lost). */
+    private void clamp(final Client c, final int s)
+    {
+        final long firstRetained = c.reader[s].firstRetainedSeq();
+        CloseHelper.quietClose(c.reader[s]::close);
+        c.reader[s] = venue.eventStream(s, VenueClients.EARLIEST);
+        c.clamped[s] = true;
+        if (!c.resend[s])
+        {
+            c.resend[s] = true;
+            metrics.dropCopyCursorClamped.incrementAndGet();
+            LOG.warn("drop copy {}: shard {} cursor {} is before the retained events (first retained {}): " +
+                "resuming at the earliest retained event, the reports in between are not sent", c.compId, s,
+                c.cursor[s], firstRetained);
+        }
     }
 
     private final class CatchUpHandler implements EventStreamClient.EventHandler
@@ -295,7 +334,11 @@ public final class DropCopySink implements PostTradeSink
             {
                 return;
             }
-            if (c.cursor[s] != 0 && seq != c.cursor[s] + 1)
+            if (c.clamped[s])
+            {
+                c.clamped[s] = false; // the first event after a clamp may follow a gap
+            }
+            else if (c.cursor[s] != 0 && seq != c.cursor[s] + 1)
             {
                 throw new IllegalStateException("drop copy " + c.compId + ": event gap on shard " + s + ": expected " +
                     (c.cursor[s] + 1) + ", got " + seq);
@@ -325,7 +368,7 @@ public final class DropCopySink implements PostTradeSink
         final long timestampNs = Events.timestampNs(buffer, offset);
         final int tsLen = ts.encodeFrom(timestampNs, TimeUnit.NANOSECONDS);
         er.reset();
-        er.header().possResend(replay && c.known && timestampNs < possResendBeforeNs);
+        er.header().possResend(replay && (c.resend[shardId] || c.known && timestampNs < possResendBeforeNs));
         er.orderID(d.orderId() == 0 ? "NONE" : Long.toString(d.orderId()))
             .execID(Events.execId(buffer, offset))
             .clOrdID(Long.toString(d.clOrdId()))
@@ -426,6 +469,8 @@ public final class DropCopySink implements PostTradeSink
         final Client c = client(compId);
         c.firmId = logon.firmId();
         c.session = session;
+        c.seenMs = System.currentTimeMillis();
+        java.util.Arrays.fill(c.resumed, false);
         if (logon.resumeFrom() != null && !logon.resumeFrom().isBlank())
         {
             applyResumeFrom(c, logon.resumeFrom());
@@ -433,6 +478,8 @@ public final class DropCopySink implements PostTradeSink
         for (int s = 0; s < shards; s++)
         {
             c.catchUp[s] = true;
+            c.clamped[s] = false;
+            c.resend[s] = false;
         }
         c.retryAtMs = 0;
         handler.client = c;
@@ -457,6 +504,7 @@ public final class DropCopySink implements PostTradeSink
                 if (s >= 0 && s < c.cursor.length && seq >= 0)
                 {
                     c.cursor[s] = seq;
+                    c.resumed[s] = true;
                 }
             }
             catch (final RuntimeException ignore)
@@ -473,6 +521,7 @@ public final class DropCopySink implements PostTradeSink
             return;
         }
         c.session = null;
+        c.seenMs = System.currentTimeMillis();
         for (int s = 0; s < shards; s++)
         {
             if (c.reader[s] != null)
@@ -527,6 +576,21 @@ public final class DropCopySink implements PostTradeSink
 
     private void writeCheckpoint(final boolean clean)
     {
+        final long nowMs = System.currentTimeMillis();
+        for (final java.util.Iterator<Client> it = clients.values().iterator(); it.hasNext(); )
+        {
+            final Client c = it.next();
+            if (c.session != null)
+            {
+                c.seenMs = nowMs;
+            }
+            else if (nowMs - c.seenMs > cursorRetentionMs)
+            {
+                it.remove();
+                LOG.info("drop copy: pruned client {} (offline since {}), cursors {}", c.compId,
+                    java.time.Instant.ofEpochMilli(c.seenMs), java.util.Arrays.toString(c.cursor));
+            }
+        }
         final Map<String, String> m = new LinkedHashMap<>();
         m.put("clean", Boolean.toString(clean));
         for (int s = 0; s < shards; s++)
@@ -535,6 +599,7 @@ public final class DropCopySink implements PostTradeSink
         }
         for (final Client c : clients.values())
         {
+            m.put("seen." + c.compId, Long.toString(c.seenMs));
             for (int s = 0; s < shards; s++)
             {
                 m.put("session." + c.compId + "." + s, Long.toString(c.cursor[s]));
@@ -595,9 +660,17 @@ public final class DropCopySink implements PostTradeSink
         final long[] cursor;
         final boolean[] catchUp;
         final EventStreamClient[] reader;
+        /** The shard's cursor came from LmbResumeFrom at this logon (a 0 then means the start, not the day start). */
+        final boolean[] resumed;
+        /** The catch-up reader was reopened at EARLIEST: the next event may follow a gap. */
+        final boolean[] clamped;
+        /** This catch-up started after a clamp: its reports carry PossResend=Y. */
+        final boolean[] resend;
         int firmId;
         Session session;
         long retryAtMs;
+        /** Last logon, logoff or checkpoint while online (epoch ms). */
+        long seenMs;
         /** Present in the checkpoint at open: may have received reports the checkpoint does not cover. */
         boolean known;
 
@@ -607,6 +680,9 @@ public final class DropCopySink implements PostTradeSink
             this.cursor = new long[shards];
             this.catchUp = new boolean[shards];
             this.reader = new EventStreamClient[shards];
+            this.resumed = new boolean[shards];
+            this.clamped = new boolean[shards];
+            this.resend = new boolean[shards];
         }
 
         boolean wants(final long reportFirmId)

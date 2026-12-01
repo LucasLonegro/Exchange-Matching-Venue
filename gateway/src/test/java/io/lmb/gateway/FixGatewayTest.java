@@ -54,7 +54,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 /** FIX round trips through the gateway's Artio acceptor, driven by an Artio initiator in the test. */
 class FixGatewayTest
 {
-    private static final AtomicInteger FIX_PORTS = new AtomicInteger(33500 + (int)(ProcessHandle.current().pid() % 20) * 10);
+    private static final AtomicInteger FIX_PORTS = new AtomicInteger(23500 + (int)(ProcessHandle.current().pid() % 20) * 10);
 
     private final Fixture fx = new Fixture();
     private final List<FixClient> fixClients = new ArrayList<>();

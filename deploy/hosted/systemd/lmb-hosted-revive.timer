@@ -1,0 +1,9 @@
+# Before the 07:00 pre-open (Paris), every day. Not Persistent (boot already starts lmb.target).
+[Unit]
+Description=LMB hosted: morning revive of failed LMB units
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 Europe/Paris
+
+[Install]
+WantedBy=timers.target

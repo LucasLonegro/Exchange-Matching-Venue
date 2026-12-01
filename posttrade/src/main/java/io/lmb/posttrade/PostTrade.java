@@ -80,7 +80,7 @@ public final class PostTrade implements AutoCloseable
                     config.dropCopyCompId, config.dropCopyAdminKey, config.dropCopyTermBufferLength,
                     config.dropCopyDeleteLogsOnStart, firms, metrics).start();
                 add(new DropCopySink(dropCopyEngine, venue, tickers, config.dropCopyExecTypes,
-                    config.dropCopyCheckpointIntervalMs, metrics));
+                    config.dropCopyCheckpointIntervalMs, config.dropCopyCursorRetentionDays, metrics));
             }
             if (config.surveillanceEnabled)
             {

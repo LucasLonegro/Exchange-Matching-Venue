@@ -34,6 +34,13 @@ import java.util.concurrent.TimeUnit;
  * that it cannot serve the requested range, or when no progress is made for the stall timeout while
  * the member says it has newer events.
  *
+ * <p>Start values {@link VenueClients#LATEST}, {@link VenueClients#DAY_START} and {@link VenueClients#EARLIEST}
+ * are resolved by the first member that serves the request; the client then continues from that eventSeq
+ * ({@link #resolvedStart()}), on any member. When a followed live segment ends (the member rolled to a
+ * new day segment) the client asks the same member again for the rest. When every member answered
+ * TOO_OLD for the current position the client says so ({@link #isTooOld()}, {@link #firstRetainedSeq()})
+ * and keeps retrying; it never skips ahead by itself.
+ *
  * <p>Single-threaded. Must be polled regularly: the member drops the session (and its replay) when
  * keep-alives stop, after which the client simply reconnects.
  */
@@ -69,6 +76,7 @@ public final class ClusterEventStreamClient implements EventStreamClient
     private int currentMember = -1;
     private int lastTriedMember = -1;
     private long correlationId;
+    private long requestedAfter;
     private int requestLength;
     private boolean requestSent;
     private long requestDeadlineNs;
@@ -93,6 +101,13 @@ public final class ClusterEventStreamClient implements EventStreamClient
     private long reconnects;
     private long unavailableResponses;
     private long lastUnavailableReason;
+    private long resolvedStart;
+    private boolean endRequested;
+    /** Per member: the position it last answered TOO_OLD for (Long.MIN_VALUE = none), and its firstSeq then. */
+    private final long[] tooOldAt;
+    private final long[] tooOldFirstSeq;
+    private boolean tooOld;
+    private long tooOldEvents;
 
     ClusterEventStreamClient(
         final Aeron aeron, final Topology topology, final int shardId, final long fromEventSeq, final ClientConfig config)
@@ -102,6 +117,10 @@ public final class ClusterEventStreamClient implements EventStreamClient
         this.config = config;
         this.memberCount = topology.membersPerShard();
         this.lastEventSeq = fromEventSeq;
+        this.resolvedStart = fromEventSeq;
+        this.tooOldAt = new long[memberCount];
+        this.tooOldFirstSeq = new long[memberCount];
+        java.util.Arrays.fill(tooOldAt, Long.MIN_VALUE);
         this.clientId = ThreadLocalRandom.current().nextLong() & Long.MAX_VALUE;
         this.controlPubs = new Publication[memberCount];
         this.memberBadUntilNs = new long[memberCount];
@@ -194,6 +213,45 @@ public final class ClusterEventStreamClient implements EventStreamClient
     public long lastUnavailableReason()
     {
         return lastUnavailableReason;
+    }
+
+    /**
+     * The afterSeq this stream started from: fromEventSeq, or for LATEST / DAY_START / EARLIEST the value
+     * the first serving member resolved it to (still the negative constant until then).
+     */
+    public long resolvedStart()
+    {
+        return resolvedStart;
+    }
+
+    /**
+     * True while every member answered TOO_OLD for the current position (the events were purged
+     * everywhere). The client keeps retrying; restart from {@link VenueClients#EARLIEST} or
+     * {@link VenueClients#DAY_START} to move on.
+     */
+    public boolean isTooOld()
+    {
+        return tooOld;
+    }
+
+    /** Smallest first retained eventSeq reported in the TOO_OLD answers of the members, 0 if none. */
+    public long firstRetainedSeq()
+    {
+        long first = 0;
+        for (int m = 0; m < memberCount; m++)
+        {
+            if (tooOldAt[m] != Long.MIN_VALUE && tooOldFirstSeq[m] > 0)
+            {
+                first = first == 0 ? tooOldFirstSeq[m] : Math.min(first, tooOldFirstSeq[m]);
+            }
+        }
+        return first;
+    }
+
+    /** Times the stream became TOO_OLD on every member. */
+    public long tooOldEvents()
+    {
+        return tooOldEvents;
     }
 
     @Override
@@ -291,6 +349,10 @@ public final class ClusterEventStreamClient implements EventStreamClient
         {
             lastProgressNs = now;
         }
+        if (count > 0)
+        {
+            endRequested = false;
+        }
 
         if (image.isEndOfStream() || image.isClosed())
         {
@@ -299,6 +361,14 @@ public final class ClusterEventStreamClient implements EventStreamClient
                 if (endEventSeq >= 0 && lastEventSeq >= endEventSeq)
                 {
                     // bounded replay of an older recording segment finished: ask for the rest
+                    startRequest(currentMember, now);
+                }
+                else if (endEventSeq < 0 && !endRequested)
+                {
+                    // the followed live segment was closed (day roll): the member continues in a new one
+                    LOG.debug("shard {}: live segment of member {} ended at eventSeq {}; asking again",
+                        shardId, currentMember, lastEventSeq);
+                    endRequested = true;
                     startRequest(currentMember, now);
                 }
                 else
@@ -383,10 +453,15 @@ public final class ClusterEventStreamClient implements EventStreamClient
             case EventProtocol.REPLAY_STARTED:
                 if (state == State.REQUESTING && EventProtocol.rsCorrelationId(buffer, offset) == correlationId)
                 {
-                    if (lastEventSeq == VenueClients.LATEST)
+                    if (lastEventSeq < 0)
                     {
+                        // LATEST, DAY_START or EARLIEST: continue by seq from what this member resolved
                         lastEventSeq = EventProtocol.rsResolvedAfterSeq(buffer, offset);
+                        resolvedStart = lastEventSeq;
+                        LOG.info("shard {}: event stream start {} resolved by member {} to after eventSeq {}",
+                            shardId, startName(requestedAfter), currentMember, lastEventSeq);
                     }
+                    tooOld = false;
                     replaySessionId = (int)EventProtocol.rsReplaySessionId(buffer, offset);
                     endEventSeq = EventProtocol.rsEndEventSeq(buffer, offset);
                     memberLastSeq = EventProtocol.rsLastSeq(buffer, offset);
@@ -413,6 +488,10 @@ public final class ClusterEventStreamClient implements EventStreamClient
                     noteLeader(EventProtocol.uaLeaderMemberId(buffer, offset));
                     final long cooldown = reason == EventProtocol.REASON_TOO_OLD || reason == EventProtocol.REASON_GAP ?
                         config.eventMemberCooldownNs * 10 : config.eventMemberCooldownNs;
+                    if (reason == EventProtocol.REASON_TOO_OLD && currentMember >= 0)
+                    {
+                        noteTooOld(currentMember, EventProtocol.uaFirstSeq(buffer, offset));
+                    }
                     failMember("unavailable: " + EventProtocol.reasonName(reason) + " (member holds " +
                         EventProtocol.uaFirstSeq(buffer, offset) + ".." + EventProtocol.uaLastSeq(buffer, offset) +
                         ", asked after " + lastEventSeq + ")", cooldown);
@@ -431,6 +510,34 @@ public final class ClusterEventStreamClient implements EventStreamClient
             default:
                 break;
         }
+    }
+
+    private void noteTooOld(final int member, final long firstSeq)
+    {
+        tooOldAt[member] = lastEventSeq;
+        tooOldFirstSeq[member] = firstSeq;
+        if (tooOld)
+        {
+            return;
+        }
+        for (int m = 0; m < memberCount; m++)
+        {
+            if (tooOldAt[m] != lastEventSeq)
+            {
+                return;
+            }
+        }
+        tooOld = true;
+        tooOldEvents++;
+        LOG.warn("shard {}: events after eventSeq {} are no longer retained on any member (first retained eventSeq {}); " +
+            "still retrying - restart the stream from EARLIEST or DAY_START to move on",
+            shardId, lastEventSeq, firstRetainedSeq());
+    }
+
+    private static String startName(final long start)
+    {
+        return start == VenueClients.LATEST ? "LATEST" : start == VenueClients.DAY_START ? "DAY_START" :
+            start == VenueClients.EARLIEST ? "EARLIEST" : Long.toString(start);
     }
 
     private void noteLeader(final int leader)
@@ -471,6 +578,7 @@ public final class ClusterEventStreamClient implements EventStreamClient
         currentMember = member;
         lastTriedMember = member;
         correlationId = aeron.nextCorrelationId();
+        requestedAfter = lastEventSeq;
         requestLength = EventProtocol.encodeRequest(sendBuffer, 0, correlationId, clientId, lastEventSeq,
             EventProtocol.DATA_STREAM_ID, shardId, responseEndpoint, dataEndpoint);
         requestSent = false;
@@ -521,6 +629,7 @@ public final class ClusterEventStreamClient implements EventStreamClient
             }
         }
         image = null;
+        endRequested = false;
         state = State.IDLE;
         nextAttemptNs = nowNs;
     }

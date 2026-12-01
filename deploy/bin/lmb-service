@@ -14,7 +14,8 @@
 #   LMB_HEAP (e.g. 8g; -Xms = -Xmx)   LMB_GC (zgc|g1|serial, default zgc)   LMB_LARGE_PAGES (1: hugetlbfs)
 #   LMB_CPUS (cpu list for the whole JVM, taskset)   LMB_PIN ("thread-prefix=cpu ..." see lmb-pin-threads)
 #   LMB_JAVA_OPTS (extra JVM flags)   LMB_TOPOLOGY (/etc/lmb/topology.properties)
-#   LMB_DATA_DIR (/var/lib/lmb)   LMB_LOG_DIR (/var/log/lmb)   LMB_HOME (/opt/lmb)
+#   LMB_DATA_DIR (/var/lib/lmb)   LMB_LOG_DIR (/var/log/lmb)   LMB_HOME (/opt/lmb/current)
+#   LMB_GC_LOG_FILES (10) x LMB_GC_LOG_SIZE (50m): rotated GC log in LMB_LOG_DIR
 #   LMB_EXTERNAL_DRIVER (default 1: an Aeron C media driver runs beside it at /dev/shm/aeron-<name>)
 set -euo pipefail
 
@@ -32,7 +33,7 @@ for f in "$ETC/lmb.env" "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
 done
 set +a
 
-LMB_HOME="${LMB_HOME:-/opt/lmb}"
+LMB_HOME="${LMB_HOME:-/opt/lmb/current}"
 JAVA="${JAVA:-${JAVA_HOME:+$JAVA_HOME/bin/}java}"
 
 case "$svc" in
@@ -77,7 +78,7 @@ jvm=(-Xms"$heap" -Xmx"$heap" -XX:+AlwaysPreTouch -XX:+PerfDisableSharedMem -XX:+
      -Xss1m -Djava.net.preferIPv4Stack=true -Dagrona.disable.bounds.checks=true
      --add-opens java.base/jdk.internal.misc=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED
      --add-opens java.base/java.util.zip=ALL-UNNAMED
-     "-Xlog:gc*,safepoint:file=$LOG_DIR/$name-gc.log:time,uptimenanos,level,tags:filecount=10,filesize=50m")
+     "-Xlog:gc*,safepoint:file=$LOG_DIR/$name-gc.log:time,uptimenanos,level,tags:filecount=${LMB_GC_LOG_FILES:-10},filesize=${LMB_GC_LOG_SIZE:-50m}")
 case "${LMB_GC:-zgc}" in
   zgc)    jvm+=(-XX:+UseZGC -XX:+ZGenerational) ;;
   g1)     jvm+=(-XX:+UseG1GC -XX:MaxGCPauseMillis=5) ;;

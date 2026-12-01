@@ -18,6 +18,18 @@ public final class Metrics implements AutoCloseable
         .labelNames("shard").register(registry);
     private final Gauge shardEventSeq = Gauge.builder().name("lmb_controlplane_shard_event_seq").help("last event consumed")
         .labelNames("shard").register(registry);
+    private final Gauge shardTradingDate = Gauge.builder().name("lmb_controlplane_shard_trading_date")
+        .help("shard's trading date (yyyymmdd) from its latest DayRolled").labelNames("shard").register(registry);
+    private final Gauge calendarTradingDate = Gauge.builder().name("lmb_controlplane_calendar_trading_date")
+        .help("calendar's current trading date (yyyymmdd): the session we are in or about to start").register(registry);
+    private final Counter lateRolls = Counter.builder().name("lmb_controlplane_late_day_rolls")
+        .help("day rolls sent to a stale shard outside its scheduled roll, or skipping trading days").labelNames("shard")
+        .register(registry);
+    private final Counter skippedDays = Counter.builder().name("lmb_controlplane_skipped_trading_days")
+        .help("trading days a shard missed entirely (rolled straight past them)").labelNames("shard").register(registry);
+    private final Counter streamTooOld = Counter.builder().name("lmb_controlplane_stream_too_old")
+        .help("event cursors no longer retained: the reader reopened at the earliest retained event")
+        .labelNames("shard").register(registry);
     private final Gauge pending = Gauge.builder().name("lmb_controlplane_unresolved_commands").help("commands awaiting effect")
         .register(registry);
     private final Counter issued = Counter.builder().name("lmb_controlplane_commands_issued").help("commands issued")
@@ -55,10 +67,49 @@ public final class Metrics implements AutoCloseable
         leader.set(isLeader ? 1 : 0);
     }
 
-    public void shard(final int shardId, final boolean connected, final long eventSeq)
+    public void shard(final int shardId, final boolean connected, final long eventSeq, final int tradingDate)
     {
         shardConnected.labelValues(Integer.toString(shardId)).set(connected ? 1 : 0);
         shardEventSeq.labelValues(Integer.toString(shardId)).set(eventSeq);
+        shardTradingDate.labelValues(Integer.toString(shardId)).set(tradingDate);
+    }
+
+    public void calendarTradingDate(final int tradingDate)
+    {
+        calendarTradingDate.set(tradingDate);
+    }
+
+    /** A roll sent late; skipped = trading days the shard never traded (0 if none, negative if unknown). */
+    public void lateRoll(final int shardId, final int skipped)
+    {
+        lateRolls.labelValues(Integer.toString(shardId)).inc();
+        if (skipped > 0)
+        {
+            skippedDays.labelValues(Integer.toString(shardId)).inc(skipped);
+        }
+    }
+
+    public void streamTooOld(final int shardId)
+    {
+        streamTooOld.labelValues(Integer.toString(shardId)).inc();
+    }
+
+    /** Value of lmb_controlplane_stream_too_old for a shard (tests). */
+    public double streamTooOldCount(final int shardId)
+    {
+        return streamTooOld.labelValues(Integer.toString(shardId)).get();
+    }
+
+    /** Value of lmb_controlplane_late_day_rolls for a shard (tests). */
+    public double lateRolls(final int shardId)
+    {
+        return lateRolls.labelValues(Integer.toString(shardId)).get();
+    }
+
+    /** Value of lmb_controlplane_skipped_trading_days for a shard (tests). */
+    public double skippedDays(final int shardId)
+    {
+        return skippedDays.labelValues(Integer.toString(shardId)).get();
     }
 
     public void pending(final int n)

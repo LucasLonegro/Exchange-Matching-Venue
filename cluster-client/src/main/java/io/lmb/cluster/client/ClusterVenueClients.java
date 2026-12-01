@@ -110,9 +110,9 @@ public final class ClusterVenueClients implements VenueClients
     public EventStreamClient eventStream(final int shardId, final long fromEventSeq)
     {
         checkShard(shardId);
-        if (fromEventSeq < 0 && fromEventSeq != LATEST)
+        if (fromEventSeq < EARLIEST)
         {
-            throw new IllegalArgumentException("fromEventSeq must be >= 0 or LATEST: " + fromEventSeq);
+            throw new IllegalArgumentException("fromEventSeq must be >= 0, LATEST, DAY_START or EARLIEST: " + fromEventSeq);
         }
         return new ClusterEventStreamClient(aeron, topology, shardId, fromEventSeq, config);
     }

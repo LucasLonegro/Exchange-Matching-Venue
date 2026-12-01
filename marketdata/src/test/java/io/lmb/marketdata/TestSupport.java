@@ -16,8 +16,9 @@ import java.util.function.BooleanSupplier;
 
 final class TestSupport
 {
-    /** marketdata test port range is 34000-34999; each test takes a block of 10. */
-    private static final AtomicInteger NEXT_PORT = new AtomicInteger(34000 + (int)(ProcessHandle.current().pid() % 50) * 10);
+    /** marketdata test port range is 24000-24999; each test takes a block of 10. */
+    // below the kernel ephemeral range (32768-60999): an outgoing connection can never hold one of these
+    private static final AtomicInteger NEXT_PORT = new AtomicInteger(24000 + (int)(ProcessHandle.current().pid() % 50) * 10);
 
     private TestSupport()
     {
@@ -26,9 +27,9 @@ final class TestSupport
     static int ports()
     {
         final int p = NEXT_PORT.getAndAdd(10);
-        if (p + 10 > 35000)
+        if (p + 10 > 25000)
         {
-            NEXT_PORT.set(34000);
+            NEXT_PORT.set(24000);
             return ports();
         }
         return p;

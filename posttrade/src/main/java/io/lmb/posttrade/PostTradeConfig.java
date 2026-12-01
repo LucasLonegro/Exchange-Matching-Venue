@@ -33,6 +33,8 @@ public final class PostTradeConfig
     public int dropCopyTermBufferLength = 256 * 1024;
     public boolean dropCopyDeleteLogsOnStart;
     public long dropCopyCheckpointIntervalMs = 1000;
+    /** Clients offline longer than this lose their stored cursors (they start again as new clients). */
+    public int dropCopyCursorRetentionDays = 30;
     /** Drop copy credentials: base URL of the access service's directory, polled (required by PostTradeMain). */
     public String accessUrl;
     /** Bearer token of the access service's directory; the default is the local one (lmb.access.serviceToken). */
@@ -77,6 +79,8 @@ public final class PostTradeConfig
         c.dropCopyDeleteLogsOnStart = t.getBool("lmb.posttrade.dropcopy.deleteLogsOnStart", c.dropCopyDeleteLogsOnStart);
         c.dropCopyCheckpointIntervalMs = t.getLong("lmb.posttrade.dropcopy.checkpointIntervalMs",
             c.dropCopyCheckpointIntervalMs);
+        c.dropCopyCursorRetentionDays = t.getInt("lmb.posttrade.dropcopy.cursorRetentionDays",
+            c.dropCopyCursorRetentionDays);
 
         c.surveillanceEnabled = t.getBool("lmb.posttrade.surveillance.enabled", c.surveillanceEnabled);
         c.kafkaBootstrap = t.get("lmb.posttrade.kafka.bootstrap", null);

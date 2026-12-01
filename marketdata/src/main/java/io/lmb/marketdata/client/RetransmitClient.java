@@ -34,6 +34,8 @@ public final class RetransmitClient implements AutoCloseable
         public long oldestAvailableSeq;
         public long lastSeq;
         public int symbolId;
+        /** The symbol's current feed session at the server (the snapshot's for a snapshot answer). */
+        public long sessionId;
         public final List<byte[]> messages = new ArrayList<>();
     }
 
@@ -59,12 +61,16 @@ public final class RetransmitClient implements AutoCloseable
         return address;
     }
 
-    /** Messages fromSeq..toSeq (inclusive) of the symbol; the server may serve fewer (see Response.toSeq). */
-    public Response retransmit(final int symbolId, final long fromSeq, final long toSeq) throws IOException
+    /**
+     * Messages fromSeq..toSeq (inclusive) of the symbol in feed session sessionId; the server may serve fewer
+     * (see Response.toSeq). WRONG_SESSION if sessionId is not the symbol's current session (Response.sessionId).
+     */
+    public Response retransmit(final int symbolId, final long sessionId, final long fromSeq, final long toSeq)
+        throws IOException
     {
         final RetransmitRequestEncoder e = new RetransmitRequestEncoder()
             .wrapAndApplyHeader(out, MdWire.FRAME_PREFIX_LENGTH, headerEncoder)
-            .requestId(nextRequestId++).fromSeq(fromSeq).toSeq(toSeq).symbolId(symbolId);
+            .requestId(nextRequestId++).fromSeq(fromSeq).toSeq(toSeq).symbolId(symbolId).sessionId(sessionId);
         return exchange(MdWire.HEADER_LENGTH + e.encodedLength());
     }
 
@@ -101,6 +107,7 @@ public final class RetransmitClient implements AutoCloseable
             r.oldestAvailableSeq = responseDecoder.oldestAvailableSeq();
             r.lastSeq = responseDecoder.lastSeq();
             r.symbolId = (int)responseDecoder.symbolId();
+            r.sessionId = responseDecoder.sessionId();
             final long count = responseDecoder.messageCount();
             for (long i = 0; i < count; i++)
             {
