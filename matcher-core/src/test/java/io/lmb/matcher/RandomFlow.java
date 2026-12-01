@@ -247,7 +247,13 @@ final class RandomFlow
                 if (eff == -1)
                 {
                     c = c.clone();
-                    new org.agrona.concurrent.UnsafeBuffer(c).putLong(16, h.now + 1000L * (5 + flow.rnd.nextInt(40)), java.nio.ByteOrder.LITTLE_ENDIAN);
+                    final long at = h.now + 1000L * (5 + flow.rnd.nextInt(40));
+                    new org.agrona.concurrent.UnsafeBuffer(c).putLong(16, at, java.nio.ByteOrder.LITTLE_ENDIAN);
+                    // latestTimeNs: unlimited, or a grace after which the (often late) timer no longer applies;
+                    // derived from the deadline, not drawn, so the seeds keep their command sequences
+                    final long g = (at / 1000) % 3;
+                    new org.agrona.concurrent.UnsafeBuffer(c).putLong(24, g == 0 ? 0 : at + 1000L * ((at / 3000) % (g == 1 ? 5 : 40)),
+                        java.nio.ByteOrder.LITTLE_ENDIAN);
                 }
             }
             h.send(c);

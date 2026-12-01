@@ -55,7 +55,7 @@ public final class Database implements AutoCloseable
     public static Database open(final String url, final String user, final String password, final int poolSize)
     {
         final HikariConfig hc = new HikariConfig();
-        hc.setJdbcUrl(url);
+        hc.setJdbcUrl(jdbcUrl(url));
         hc.setUsername(user);
         hc.setPassword(password);
         hc.setMaximumPoolSize(Math.max(2, poolSize));
@@ -258,5 +258,18 @@ public final class Database implements AutoCloseable
         {
             super(message, cause);
         }
+    }
+
+    /**
+     * The JDBC URL to connect with: an H2 URL gets {@code DB_CLOSE_ON_EXIT=FALSE} (unless it sets it), so H2's own
+     * JVM shutdown hook does not close the database before this service's shutdown hook made its final commit; the
+     * database closes when the service closes its last connection. Other URLs (PostgreSQL) are unchanged, and so
+     * are H2 URLs with AUTO_SERVER=TRUE (H2 refuses that combination; such a database keeps H2's hook).
+     */
+    public static String jdbcUrl(final String url)
+    {
+        final String u = url.toUpperCase(java.util.Locale.ROOT);
+        return u.startsWith("JDBC:H2:") && !u.contains("DB_CLOSE_ON_EXIT") && !u.contains("AUTO_SERVER=TRUE") ?
+            url + ";DB_CLOSE_ON_EXIT=FALSE" : url;
     }
 }

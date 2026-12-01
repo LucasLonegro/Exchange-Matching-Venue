@@ -243,9 +243,117 @@ def recording_rules(n):
         rec("lmb:access_auth_failures:increase15m", f"sum by (listener) (increase({n['ACCESS_AUTH_FAILURES_TOTAL']}[15m]))")
     if n.get("CONTROLPLANE_LOCK_HELD"):
         rec("lmb:controlplane_lock_holders", f"sum ({n['CONTROLPLANE_LOCK_HELD']})")
+    lost_days_rules(n, rec)
     if n.get("PTP_OFFSET"):
         rec("lmb:ptp_offset_seconds:abs", f"max by (instance) (abs({n['PTP_OFFSET']})) * {n['PTP_OFFSET_TO_SECONDS']}")
     return {"groups": [{"name": "lmb-recording", "interval": "5s", "rules": rules}]}
+
+
+def lost_days_rules(n, rec):
+    """Missed or lost trading days and purged event ranges (runbook 4.10). One-off events are counted over 24h so
+    the alert stays up through the next trading day; gauges that count "since start" use increase() too (a
+    restart is a reset, never a false increase)."""
+    sl, ml = n["SHARD_LABEL"], n["MEMBER_LABEL"]
+
+    def inc(key, window, by=""):
+        return f"sum {by}(increase({n[key]}[{window}]))" if n.get(key) else None
+
+    def tagged(parts, label):
+        parts = [f'label_replace({e}, "{label}", "{v}", "", ".*")' for v, e in parts if e]
+        return " or ".join(parts) if parts else None
+
+    if n.get("CLUSTER_DAY_ROLL_DATE") and n.get("CLUSTER_DAY_SNAPSHOT_DATE"):
+        rec("lmb:day_snapshot_missing",
+            f"max by ({sl}, {ml}) ({n['CLUSTER_DAY_ROLL_DATE']} > bool {n['CLUSTER_DAY_SNAPSHOT_DATE']})")
+    for key, name in (("CLUSTER_DAY_SNAPSHOTS_MISSED", "day_snapshots_missed"),
+                      ("CLUSTER_DAY_SNAPSHOT_FAILURES", "day_snapshot_failures")):
+        if n.get(key):
+            rec(f"lmb:{name}:increase24h", inc(key, "24h", f"by ({sl}, {ml}) "))
+    if n.get("CLUSTER_LOG_PURGE_FAILURES"):
+        rec("lmb:log_purge_failures:increase1h", inc("CLUSTER_LOG_PURGE_FAILURES", "1h", f"by ({sl}, {ml}) "))
+    if n.get("CLUSTER_LOG_BEHIND_PEERS"):
+        rec("lmb:log_behind_peers", f"max by ({sl}, {ml}) ({n['CLUSTER_LOG_BEHIND_PEERS']})")
+    if n.get("CONTROLPLANE_SHARD_TRADING_DATE") and n.get("CONTROLPLANE_CALENDAR_TRADING_DATE"):
+        # max over control plane instances: only the lock holder runs the calendar; a standby's values are older
+        rec("lmb:shard_trading_date", f"max by ({sl}) ({n['CONTROLPLANE_SHARD_TRADING_DATE']})")
+        rec("lmb:calendar_trading_date", f"max ({n['CONTROLPLANE_CALENDAR_TRADING_DATE']})")
+    for key, name in (("CONTROLPLANE_LATE_DAY_ROLLS_TOTAL", "late_day_rolls"),
+                      ("CONTROLPLANE_SKIPPED_TRADING_DAYS_TOTAL", "skipped_trading_days")):
+        if n.get(key):
+            rec(f"lmb:{name}:increase24h", inc(key, "24h", f"by ({sl}) "))
+    too_old = tagged([("controlplane", inc("CONTROLPLANE_STREAM_TOO_OLD_TOTAL", "24h", f"by ({sl}) ")),
+                      ("gateway", inc("GATEWAY_STREAM_TOO_OLD_TOTAL", "24h")),
+                      ("marketdata", inc("MD_STREAM_TOO_OLD_TOTAL", "24h"))], "consumer")
+    if too_old:
+        rec("lmb:stream_too_old:increase24h", too_old)
+    if n.get("MD_CHECKPOINTS_DISCARDED_TOTAL"):
+        rec("lmb:md_checkpoints_discarded:increase24h", inc("MD_CHECKPOINTS_DISCARDED_TOTAL", "24h"))
+    if n.get("MD_SHARDS_WAITING_FOR_ROLL"):
+        rec("lmb:md_shards_waiting_for_roll", f"max ({n['MD_SHARDS_WAITING_FOR_ROLL']})")
+    if n.get("LEDGER_GAPS_TOTAL"):
+        rec("lmb:ledger_gaps:increase24h", inc("LEDGER_GAPS_TOTAL", "24h"))
+    if n.get("LEDGER_RECONCILIATION_MISMATCHES_TOTAL"):
+        rec("lmb:ledger_reconciliation_mismatches:increase24h", inc("LEDGER_RECONCILIATION_MISMATCHES_TOTAL", "24h"))
+    if n.get("LEDGER_STATEMENT_DATES_WAITING"):
+        rec("lmb:ledger_statement_dates_waiting", f"max by ({sl}) ({n['LEDGER_STATEMENT_DATES_WAITING']})")
+    # per sink; the trade store's pt_gap count stands in when the per-sink series is missing
+    sink_gaps = " or ".join(e for e in (inc("POSTTRADE_SINK_GAPS_TOTAL", "24h", "by (sink) "),
+                                        tagged([("tradestore", inc("POSTTRADE_STORE_GAPS_TOTAL", "24h"))], "sink")) if e)
+    if sink_gaps:
+        rec("lmb:posttrade_sink_gaps:increase24h", sink_gaps)
+    if n.get("POSTTRADE_DROPCOPY_CURSOR_CLAMPED_TOTAL"):
+        rec("lmb:dropcopy_cursor_clamped:increase24h", inc("POSTTRADE_DROPCOPY_CURSOR_CLAMPED_TOTAL", "24h"))
+
+
+def lost_days_alerts(slo, recorded, alert):
+    def any_of(*conds):
+        return " or ".join(c for r, c in conds if r in recorded)
+
+    alert("LmbShardRolledLate", "lmb:late_day_rolls:increase24h > 0", "0m", "info",
+          "Shard {{ $labels.shard }} was rolled late {{ $value }} time(s) in 24h (missed day roll; trading days skipped: "
+          "lmb:skipped_trading_days:increase24h). Recovered by itself (runbook 4.10)", ["lmb:late_day_rolls:increase24h"])
+    alert("LmbShardOnStaleTradingDate", "lmb:shard_trading_date < on() group_left lmb:calendar_trading_date",
+          slo.get("STALE_TRADING_DATE_FOR", "15m"), "warning",
+          "Shard {{ $labels.shard }} is on trading date {{ $value }}, older than the calendar's: not rolled (shard down, "
+          "control plane not leading, or the roll refused)", ["lmb:shard_trading_date", "lmb:calendar_trading_date"])
+    alert("LmbConsumerStreamTooOld", "lmb:stream_too_old:increase24h > 0", "0m", "info",
+          "{{ $labels.consumer }} reopened {{ $value }} purged event cursor(s) in 24h{{ with $labels.shard }} on shard "
+          "{{ . }}{{ end }} (down longer than the event retention); it skipped the purged events",
+          ["lmb:stream_too_old:increase24h"])
+    snap = any_of(("lmb:day_snapshot_missing", "lmb:day_snapshot_missing > 0"),
+                  ("lmb:day_snapshots_missed:increase24h", "lmb:day_snapshots_missed:increase24h > 0"),
+                  ("lmb:day_snapshot_failures:increase24h", "lmb:day_snapshot_failures:increase24h > 0"))
+    if snap:
+        alert("LmbDaySnapshotMissed", snap, slo.get("DAY_SNAPSHOT_MISSING_FOR", "30m"), "warning",
+              "Shard {{ $labels.shard }} member {{ $labels.member }}: the latest day roll has no snapshot (or one was "
+              "missed / failed in 24h); recovery replays more log and the log purge keeps older days")
+    alert("LmbLogPurgeFailing", "lmb:log_purge_failures:increase1h > 0", "0m", "warning",
+          "Shard {{ $labels.shard }} member {{ $labels.member }}: {{ $value }} failed Raft log purge passes in 1h "
+          "(retried; the disk keeps growing while it fails)", ["lmb:log_purge_failures:increase1h"])
+    alert("LmbMemberLogBehindPeers", "lmb:log_behind_peers > 0", slo.get("LOG_BEHIND_PEERS_FOR", "10m"), "warning",
+          "Shard {{ $labels.shard }} member {{ $labels.member }}: its log ends before the peers' log starts and it is "
+          "still running (the watchdog should exit it with status 3 and the restart re-seed it)",
+          ["lmb:log_behind_peers"])
+    alert("LmbLedgerGap", "lmb:ledger_gaps:increase24h > 0", "0m", "warning",
+          "The ledger skipped {{ $value }} purged range(s) in 24h (ledger_gap): the dates in the gap have flagged "
+          "statements (gaps.txt) and positions are adopted from the next day start", ["lmb:ledger_gaps:increase24h"])
+    alert("LmbLedgerReconciliationMismatch", "lmb:ledger_reconciliation_mismatches:increase24h > 0", "0m", "warning",
+          "{{ $value }} ledger position(s) differ from the matcher's day-start header outside a gap "
+          "(ledger_reconciliation, adjusted = false): a bug; the ledger kept its own",
+          ["lmb:ledger_reconciliation_mismatches:increase24h"])
+    alert("LmbPostTradeSinkGap", "lmb:posttrade_sink_gaps:increase24h > 0", "0m", "warning",
+          "Post-trade sink {{ $labels.sink }} skipped {{ $value }} purged range(s) in 24h (events lost to it; "
+          "pt_gap rows, surveillance Gap records)", ["lmb:posttrade_sink_gaps:increase24h"])
+    alert("LmbDropCopyCursorClamped", "lmb:dropcopy_cursor_clamped:increase24h > 0", "0m", "warning",
+          "{{ $value }} drop copy catch-up(s) in 24h started after the purged range (client offline longer than the "
+          "retention): those clients missed reports (PossResend=Y replay from the earliest retained event)",
+          ["lmb:dropcopy_cursor_clamped:increase24h"])
+    alert("LmbMarketDataShardWaitingForRoll", "lmb:md_shards_waiting_for_roll > 0", "5m", "warning",
+          "{{ $value }} shard(s) had no readable day start at the market data publisher's start: their symbols are "
+          "silent on the feeds until the shard's next day roll", ["lmb:md_shards_waiting_for_roll"])
+    alert("LmbMarketDataCheckpointDiscarded", "lmb:md_checkpoints_discarded:increase24h > 0", "0m", "info",
+          "The market data publisher discarded {{ $value }} checkpoint(s) at start in 24h (older day, ahead of the "
+          "stream, unreadable) and read that shard from its day start", ["lmb:md_checkpoints_discarded:increase24h"])
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -342,7 +450,8 @@ def alerts(slo, recorded, profile):
     alert("LmbLedgerNotOpen", "lmb:ledger_up == 0", slo.get("LEDGER_DOWN_FOR", "5m"), "warning",
           "Ledger process is up but its sink is not open (restart backoff loop)", ["lmb:ledger_up"])
     alert("LmbLedgerStatementsLate", "lmb:ledger_pending_statement_dates > 0", slo.get("LEDGER_STATEMENTS_LATE_FOR", "30m"),
-          "warning", "{{ $value }} trading date(s) ended on some shards but not all: daily statements not written",
+          "warning", "{{ $value }} trading date(s) ended on some shards but not all: daily statements not written "
+          "(lmb:ledger_statement_dates_waiting names the shard holding them back)",
           ["lmb:ledger_pending_statement_dates"])
     alert("LmbAccessDirectoryStale",
           f"lmb:gateway_access_directory_age_seconds:max > {slo.get('ACCESS_DIRECTORY_STALE_SECONDS', '300')}", "1m", "warning",
@@ -360,6 +469,7 @@ def alerts(slo, recorded, profile):
           ["lmb:gateway_auth_failures:rate5m"])
     alert("LmbControlPlaneLockHolders", "lmb:controlplane_lock_holders != 1", "1m", "page",
           "{{ $value }} control plane instances hold the scheduler lock (want exactly 1)", ["lmb:controlplane_lock_holders"])
+    lost_days_alerts(slo, recorded, alert)
     rules.append({"alert": "LmbTargetDown", "expr": 'up{job=~"lmb-.*"} == 0', "for": slo.get("TARGET_DOWN_FOR", "1m"),
                   "labels": {"severity": "warning", "profile": profile},
                   "annotations": {"summary": "{{ $labels.job }} {{ $labels.instance }} is not answering /metrics",

@@ -13,7 +13,9 @@ import java.util.Map;
  * (original, replace and cancel request ids). Built from the live event streams, so it covers every
  * order the gateway has seen, not only its own sessions'. Serves OrderQuery.GetOrder and lets the
  * core recognise a resent request whose outcome is already known. Bounded: the oldest keys are
- * evicted beyond {@code maxEntries}. Core thread only.
+ * evicted beyond {@code maxEntries}. Every order is a DAY order, so a shard's entries are dropped at its
+ * {@code DayRolled} ({@link #dropShard}): the cache holds the current trading day only (clOrdIds may be
+ * reused the next day). Core thread only.
  */
 final class OrderCache
 {
@@ -24,6 +26,7 @@ final class OrderCache
     static final class Entry
     {
         final long orderId;
+        int shardId;
         long sessionId;
         byte[] lastReport;
 
@@ -54,7 +57,8 @@ final class OrderCache
         };
     }
 
-    void onReport(final ExecutionReportDecoder er, final DirectBuffer buffer, final int offset, final int length)
+    void onReport(final int shardId, final ExecutionReportDecoder er, final DirectBuffer buffer, final int offset,
+        final int length)
     {
         final Key key = new Key((int)er.firmId(), er.clOrdId());
         if (er.execType() == ExecType.REJECTED && er.rejectReason() == RejectReason.DUPLICATE_CLORDID &&
@@ -80,6 +84,7 @@ final class OrderCache
             entry = new Entry(0);
         }
         entry.lastReport = copy;
+        entry.shardId = shardId;
         entry.sessionId = er.sessionId();
         byKey.put(key, entry);
         if (er.origClOrdId() != 0 && orderId != 0)
@@ -91,6 +96,15 @@ final class OrderCache
     Entry get(final int firmId, final long clOrdId)
     {
         return byKey.get(new Key(firmId, clOrdId));
+    }
+
+    /** Drops every entry of the shard (its trading day ended, or its stream was reopened). O(size). */
+    int dropShard(final int shardId)
+    {
+        final int before = byKey.size();
+        byKey.values().removeIf(e -> e.shardId == shardId);
+        byOrderId.values().removeIf(e -> e.shardId == shardId);
+        return before - byKey.size();
     }
 
     int size()

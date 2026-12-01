@@ -6,7 +6,7 @@ Wants=lmb-ptp4l.service
 
 [Service]
 Type=simple
-ExecStart=/opt/lmb/bin/lmb-ptp-exporter --dir /var/lib/node_exporter/textfile --interval 1
+ExecStart=/opt/lmb/current/bin/lmb-ptp-exporter --dir /var/lib/node_exporter/textfile --interval 1
 Restart=always
 RestartSec=5
 CPUAffinity=0

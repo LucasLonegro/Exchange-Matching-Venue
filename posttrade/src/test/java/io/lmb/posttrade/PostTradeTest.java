@@ -30,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** The assembled instance with the local profile: H2 file database, JSON-lines surveillance, FIX drop copy. */
 class PostTradeTest
 {
-    private static final int BASE = 37050 + (int)(ProcessHandle.current().pid() % 20) * 2;
+    private static final int BASE = 27050 + (int)(ProcessHandle.current().pid() % 20) * 2;
 
     private final TestVenue venue = new TestVenue(2).standardSetup();
     private final Path dataDir = Path.of("target", "test-data", "pt-" + System.nanoTime()).toAbsolutePath();
@@ -122,6 +122,6 @@ class PostTradeTest
         stop();
         assertEquals(venueCount(TradeDecoder.TEMPLATE_ID), query("SELECT COUNT(*) FROM pt_trade"));
         assertEquals(venueCount(TradeDecoder.TEMPLATE_ID) + venueCount(ExecutionReportDecoder.TEMPLATE_ID),
-            Files.readAllLines(dataDir.resolve("posttrade/0/surveillance.jsonl")).size());
+            Files.readAllLines(dataDir.resolve("posttrade/0/surveillance-00000000.jsonl")).size());
     }
 }

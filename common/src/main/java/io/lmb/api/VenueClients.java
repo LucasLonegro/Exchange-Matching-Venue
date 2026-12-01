@@ -30,12 +30,20 @@ public interface VenueClients extends AutoCloseable
     CommandClient commandClient(int shardId);
 
     /**
-     * A new event stream reader delivering events with eventSeq > fromEventSeq.
-     * Use 0 to read from the start of the retained stream, or {@link #LATEST} to start at the live edge.
+     * A new event stream reader delivering events with eventSeq > fromEventSeq, or from a start the member
+     * resolves: {@link #LATEST} (the live edge), {@link #DAY_START} (the latest day start: the day-start
+     * header first, then the day) or {@link #EARLIEST} (the first retained event). Use 0 for the start of
+     * the stream (refused as too old once retention purged it). A resolved start becomes a plain eventSeq,
+     * so a reconnect to another member continues by seq.
      */
     EventStreamClient eventStream(int shardId, long fromEventSeq);
 
+    /** Start at the member's last event: only new events. */
     long LATEST = -1L;
+    /** Start after the member's latest DayRolled (never before its first retained event). */
+    long DAY_START = -2L;
+    /** Start at the member's first retained event. */
+    long EARLIEST = -3L;
 
     @Override
     void close();

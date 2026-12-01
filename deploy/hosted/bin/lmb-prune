@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Hosted profile, nightly (lmb-hosted-prune.timer): bounds the post-trade surveillance day files, which nothing
+else prunes. In every <data>/posttrade/<i>/: the newest surveillance-<yyyymmdd>.jsonl is the open one and is never
+touched (nor any .tmp); older (closed) day files are gzipped once their trading date is more than
+LMB_PRUNE_GZIP_DAYS (2) days old, and .jsonl.gz files are deleted after LMB_PRUNE_KEEP_DAYS (60) days
+(0 = never). Dates come from the file names (trading dates), not mtimes, so a long outage changes nothing.
+
+    lmb-prune [--dry-run]
+"""
+import datetime
+import gzip
+import os
+import re
+import shutil
+import sys
+
+DAY = re.compile(r"^surveillance-(\d{8})\.jsonl$")
+GZ = re.compile(r"^surveillance-(\d{8})\.jsonl\.gz$")
+
+
+def age_days(yyyymmdd, today):
+    if yyyymmdd == "00000000":  # before the first DayRolled
+        return 1 << 30
+    return (today - datetime.datetime.strptime(yyyymmdd, "%Y%m%d").date()).days
+
+
+def gzip_file(path, dry):
+    if dry:
+        return
+    tmp = path + ".gz.tmp"
+    with open(path, "rb") as src, open(tmp, "wb") as raw:
+        with gzip.GzipFile(filename=os.path.basename(path), mode="wb", fileobj=raw, mtime=0) as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        raw.flush()
+        os.fsync(raw.fileno())
+    os.replace(tmp, path + ".gz")
+    os.unlink(path)
+
+
+def prune_dir(d, today, gzip_days, keep_days, dry):
+    names = sorted(os.listdir(d))
+    days = [n for n in names if DAY.match(n)]
+    for n in days[:-1]:  # the newest day file is the open one
+        if age_days(DAY.match(n).group(1), today) > gzip_days:
+            print(f"gzip {d}/{n}")
+            gzip_file(os.path.join(d, n), dry)
+    if keep_days > 0:
+        for n in sorted(os.listdir(d)) if not dry else names:
+            m = GZ.match(n)
+            if m and age_days(m.group(1), today) > keep_days:
+                print(f"delete {d}/{n}")
+                if not dry:
+                    os.unlink(os.path.join(d, n))
+
+
+def main():
+    dry = "--dry-run" in sys.argv[1:]
+    data = os.environ.get("LMB_DATA_DIR", "/var/lib/lmb")
+    gzip_days = int(os.environ.get("LMB_PRUNE_GZIP_DAYS", "2"))
+    keep_days = int(os.environ.get("LMB_PRUNE_KEEP_DAYS", "60"))
+    today = datetime.date.today()
+    base = os.path.join(data, "posttrade")
+    if not os.path.isdir(base):
+        print(f"{base}: none")
+        return
+    for inst in sorted(os.listdir(base)):
+        d = os.path.join(base, inst)
+        if os.path.isdir(d):
+            prune_dir(d, today, gzip_days, keep_days, dry)
+
+
+if __name__ == "__main__":
+    main()

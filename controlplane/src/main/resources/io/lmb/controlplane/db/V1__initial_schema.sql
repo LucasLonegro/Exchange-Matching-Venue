@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS schedule_sent (
   sent_ms BIGINT NOT NULL,
   PRIMARY KEY (trading_date, phase, shard_id));
 
+-- Compressed calendar (lmb.controlplane.calendar.cycleSec > 0, tests only): cycle 0 starts at anchor_ms and trades
+-- first_date. One row; written by the first leader that runs with that cycle, so both instances and restarts agree.
+CREATE TABLE IF NOT EXISTS calendar_cycle (
+  id INTEGER PRIMARY KEY,
+  cycle_ms BIGINT NOT NULL,
+  anchor_ms BIGINT NOT NULL,
+  first_date INTEGER NOT NULL,
+  created_ms BIGINT NOT NULL);
+
 -- Allocator targets per firm and shard (what it is steering towards; confirmed values are in shard_firm_state).
 CREATE TABLE IF NOT EXISTS risk_budget (
   firm_id INTEGER NOT NULL,

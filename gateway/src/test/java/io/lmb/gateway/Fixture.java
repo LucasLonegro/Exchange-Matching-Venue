@@ -16,12 +16,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Two scripted shards in an {@link InMemoryVenue}, reference data, and gateways on loopback ports
- * from the module's range (33000-33999). Event streams can be paused per shard to model a slow or
+ * from the module's range (23000-23999, below the kernel ephemeral range). Event streams can be paused per shard to model a slow or
  * failed-over event stream while commands still apply.
  */
 final class Fixture implements AutoCloseable
 {
-    private static final AtomicInteger PORTS = new AtomicInteger(33000 + (int)(ProcessHandle.current().pid() % 20) * 10);
+    private static final AtomicInteger PORTS = new AtomicInteger(23000 + (int)(ProcessHandle.current().pid() % 20) * 10);
 
     static final SymbolDirectory SYMBOLS = new SymbolDirectory(List.of(
         new SymbolDirectory.Symbol(1, "AAPL", 0, 1, 1, 19000, 1000, 100_000),
@@ -40,7 +40,7 @@ final class Fixture implements AutoCloseable
     static int nextPort()
     {
         final int p = PORTS.getAndIncrement();
-        if (p > 33499)
+        if (p > 23499)
         {
             throw new IllegalStateException("out of test ports");
         }
@@ -77,6 +77,18 @@ final class Fixture implements AutoCloseable
     Gateway gateway(final GatewayConfig cfg, final AccessDirectorySource access) throws Exception
     {
         final Gateway g = new Gateway(cfg, venue, SYMBOLS, access).start();
+        gateways.add(g);
+        if (!g.awaitReady(5_000))
+        {
+            throw new IllegalStateException("gateway not ready");
+        }
+        return g;
+    }
+
+    /** A gateway on its own venue view (e.g. a second {@link PausableVenue} over {@link #inMemory}). */
+    Gateway gateway(final GatewayConfig cfg, final VenueClients venueView) throws Exception
+    {
+        final Gateway g = new Gateway(cfg, venueView, SYMBOLS, AccessDirectorySource.fixed(ACCESS)).start();
         gateways.add(g);
         if (!g.awaitReady(5_000))
         {
@@ -199,6 +211,16 @@ final class Fixture implements AutoCloseable
                 public boolean isConnected()
                 {
                     return d.isConnected();
+                }
+
+                public boolean isTooOld()
+                {
+                    return !paused(shardId) && d.isTooOld();
+                }
+
+                public long firstRetainedSeq()
+                {
+                    return d.firstRetainedSeq();
                 }
 
                 public void close()

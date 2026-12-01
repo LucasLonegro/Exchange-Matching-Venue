@@ -189,7 +189,7 @@ groups:
           severity: "warning"
           profile: "local"
         annotations:
-          summary: "{{ $value }} trading date(s) ended on some shards but not all: daily statements not written"
+          summary: "{{ $value }} trading date(s) ended on some shards but not all: daily statements not written (lmb:ledger_statement_dates_waiting names the shard holding them back)"
           runbook: "docs/operations.md"
       - alert: "LmbAccessDirectoryStale"
         expr: "lmb:gateway_access_directory_age_seconds:max > 300"
@@ -235,6 +235,114 @@ groups:
           profile: "local"
         annotations:
           summary: "{{ $value }} control plane instances hold the scheduler lock (want exactly 1)"
+          runbook: "docs/operations.md"
+      - alert: "LmbShardRolledLate"
+        expr: "lmb:late_day_rolls:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "info"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} was rolled late {{ $value }} time(s) in 24h (missed day roll; trading days skipped: lmb:skipped_trading_days:increase24h). Recovered by itself (runbook 4.10)"
+          runbook: "docs/operations.md"
+      - alert: "LmbShardOnStaleTradingDate"
+        expr: "lmb:shard_trading_date < on() group_left lmb:calendar_trading_date"
+        for: "15m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} is on trading date {{ $value }}, older than the calendar's: not rolled (shard down, control plane not leading, or the roll refused)"
+          runbook: "docs/operations.md"
+      - alert: "LmbConsumerStreamTooOld"
+        expr: "lmb:stream_too_old:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "info"
+          profile: "local"
+        annotations:
+          summary: "{{ $labels.consumer }} reopened {{ $value }} purged event cursor(s) in 24h{{ with $labels.shard }} on shard {{ . }}{{ end }} (down longer than the event retention); it skipped the purged events"
+          runbook: "docs/operations.md"
+      - alert: "LmbDaySnapshotMissed"
+        expr: "lmb:day_snapshot_missing > 0 or lmb:day_snapshots_missed:increase24h > 0 or lmb:day_snapshot_failures:increase24h > 0"
+        for: "30m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} member {{ $labels.member }}: the latest day roll has no snapshot (or one was missed / failed in 24h); recovery replays more log and the log purge keeps older days"
+          runbook: "docs/operations.md"
+      - alert: "LmbLogPurgeFailing"
+        expr: "lmb:log_purge_failures:increase1h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} member {{ $labels.member }}: {{ $value }} failed Raft log purge passes in 1h (retried; the disk keeps growing while it fails)"
+          runbook: "docs/operations.md"
+      - alert: "LmbMemberLogBehindPeers"
+        expr: "lmb:log_behind_peers > 0"
+        for: "10m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} member {{ $labels.member }}: its log ends before the peers' log starts and it is still running (the watchdog should exit it with status 3 and the restart re-seed it)"
+          runbook: "docs/operations.md"
+      - alert: "LmbLedgerGap"
+        expr: "lmb:ledger_gaps:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "The ledger skipped {{ $value }} purged range(s) in 24h (ledger_gap): the dates in the gap have flagged statements (gaps.txt) and positions are adopted from the next day start"
+          runbook: "docs/operations.md"
+      - alert: "LmbLedgerReconciliationMismatch"
+        expr: "lmb:ledger_reconciliation_mismatches:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} ledger position(s) differ from the matcher's day-start header outside a gap (ledger_reconciliation, adjusted = false): a bug; the ledger kept its own"
+          runbook: "docs/operations.md"
+      - alert: "LmbPostTradeSinkGap"
+        expr: "lmb:posttrade_sink_gaps:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Post-trade sink {{ $labels.sink }} skipped {{ $value }} purged range(s) in 24h (events lost to it; pt_gap rows, surveillance Gap records)"
+          runbook: "docs/operations.md"
+      - alert: "LmbDropCopyCursorClamped"
+        expr: "lmb:dropcopy_cursor_clamped:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} drop copy catch-up(s) in 24h started after the purged range (client offline longer than the retention): those clients missed reports (PossResend=Y replay from the earliest retained event)"
+          runbook: "docs/operations.md"
+      - alert: "LmbMarketDataShardWaitingForRoll"
+        expr: "lmb:md_shards_waiting_for_roll > 0"
+        for: "5m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} shard(s) had no readable day start at the market data publisher's start: their symbols are silent on the feeds until the shard's next day roll"
+          runbook: "docs/operations.md"
+      - alert: "LmbMarketDataCheckpointDiscarded"
+        expr: "lmb:md_checkpoints_discarded:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "info"
+          profile: "local"
+        annotations:
+          summary: "The market data publisher discarded {{ $value }} checkpoint(s) at start in 24h (older day, ahead of the stream, unreadable) and read that shard from its day start"
           runbook: "docs/operations.md"
       - alert: "LmbTargetDown"
         expr: "up{job=~\"lmb-.*\"} == 0"

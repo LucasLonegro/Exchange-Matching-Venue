@@ -50,6 +50,15 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
     /** Per shard: caught up with the live edge once / currently not multicasting because of a start-up backlog. */
     private boolean[] caughtUp;
     private boolean[] suppress;
+    /** Per shard: reading a backlog after a (re)open; full polls are kept off UDP. */
+    private boolean[] backlog;
+    /** Per shard: resolving DAY_START (and LATEST for a checkpoint) before the main reader opens. */
+    private Probe[] probeDay;
+    private Probe[] probeLatest;
+    /** Per shard: the shard's builder state came from the checkpoint and is not validated yet. */
+    private boolean[] fromCheckpoint;
+    /** Per shard: >= 0 while a fresh start reads from D-1 (to get the DayRolled at D); -1 otherwise. */
+    private long[] freshAt;
     private volatile int shardsCaughtUp;
     /** Per shard: last eventSeq consumed, published for other threads (metrics, logs). */
     private final AtomicLongArray lastSeqs;
@@ -96,26 +105,180 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
     /** Restores the checkpoint, opens the streams and primes the gRPC fan-out. Call on the publisher thread. */
     public void start() throws IOException
     {
-        final boolean restored = config.dataDir != null && StateCheckpoint.restore(config.dataDir, builder, config.sessionId);
-        streams = new EventStreamClient[config.shards];
-        caughtUp = new boolean[config.shards];
-        suppress = new boolean[config.shards];
-        for (int shard = 0; shard < config.shards; shard++)
+        final StateCheckpoint.Result r = config.dataDir == null ? StateCheckpoint.Result.NONE
+            : StateCheckpoint.restore(config.dataDir, builder, config.sessionId);
+        if (r == StateCheckpoint.Result.DISCARDED)
         {
-            final long from = builder.committedEventSeq(shard);
-            streams[shard] = venue.eventStream(shard, from);
-            lastSeqs.set(shard, from);
-            LOG.info("shard {}: reading events after eventSeq {}{}", shard, from, restored ? " (checkpoint)" : "");
+            metrics.checkpointsDiscarded.incrementAndGet();
         }
-        if (fanout != null)
+        final int n = config.shards;
+        streams = new EventStreamClient[n];
+        caughtUp = new boolean[n];
+        suppress = new boolean[n];
+        backlog = new boolean[n];
+        probeDay = new Probe[n];
+        probeLatest = new Probe[n];
+        fromCheckpoint = new boolean[n];
+        freshAt = new long[n];
+        metrics.bindSessions(builder::session);
+        for (int shard = 0; shard < n; shard++)
         {
-            final IntArrayList ids = builder.sortedSymbolIds();
-            for (int i = 0; i < ids.size(); i++)
+            fromCheckpoint[shard] = r == StateCheckpoint.Result.RESTORED && builder.knows(shard);
+            openProbes(shard);
+        }
+    }
+
+    /** Counts what a probe reader delivered, to recover the start the member resolved. */
+    private static final class Probe implements EventStreamClient.EventHandler
+    {
+        final EventStreamClient reader;
+        long delivered;
+
+        Probe(final EventStreamClient reader)
+        {
+            this.reader = reader;
+        }
+
+        public void onEvent(final DirectBuffer buffer, final int offset, final int length)
+        {
+            delivered++;
+        }
+
+        /** The resolved afterSeq, or -1 while the member has not answered. */
+        long resolve()
+        {
+            if (reader.lastEventSeq() < 0)
             {
-                final int len = snapshotWriter.write(builder.symbol(ids.getInt(i)), snapshotBuffer, 0);
+                reader.poll(this, 1);
+            }
+            return reader.lastEventSeq() < 0 ? -1 : reader.lastEventSeq() - delivered;
+        }
+    }
+
+    private void openProbes(final int shard)
+    {
+        streams[shard] = null;
+        freshAt[shard] = -1;
+        probeDay[shard] = new Probe(venue.eventStream(shard, VenueClients.DAY_START));
+        probeLatest[shard] = fromCheckpoint[shard] ? new Probe(venue.eventStream(shard, VenueClients.LATEST)) : null;
+    }
+
+    /**
+     * Start rule per shard: keep the checkpoint only if the latest day start D is at or before its eventSeq C and
+     * the stream's last eventSeq L is at or after it (D <= C <= L); otherwise start fresh: from 0 on a shard that
+     * never rolled, else after D-1 so the DayRolled at D starts the session exactly as in a running publisher.
+     */
+    private int probe(final int shard)
+    {
+        final long d = probeDay[shard].resolve();
+        if (d < 0)
+        {
+            return 0;
+        }
+        long l = -1;
+        if (probeLatest[shard] != null)
+        {
+            l = probeLatest[shard].resolve();
+            if (l < 0)
+            {
+                return 0;
+            }
+            probeLatest[shard].reader.close();
+            probeLatest[shard] = null;
+        }
+        probeDay[shard].reader.close();
+        probeDay[shard] = null;
+        if (fromCheckpoint[shard])
+        {
+            fromCheckpoint[shard] = false;
+            final long c = builder.committedEventSeq(shard);
+            if (l < c)
+            {
+                LOG.warn("shard {}: checkpoint at eventSeq {} is ahead of the stream (last {}): cluster wiped? "
+                    + "starting fresh at the day start", shard, c, l);
+            }
+            else if (d > c)
+            {
+                LOG.info("shard {}: checkpoint at eventSeq {} is from an older trading day (day start {}): starting "
+                    + "fresh at the day start", shard, c, d);
+            }
+            else
+            {
+                openMain(shard, c);
+                primeFanout(shard);
+                LOG.info("shard {}: reading events after eventSeq {} (checkpoint, session {})", shard, c,
+                    builder.session(shard));
+                return 1;
+            }
+            metrics.checkpointsDiscarded.incrementAndGet();
+        }
+        if (d == 0)
+        {
+            builder.resetShard(shard, 0, config.sessionId, true);
+            openMain(shard, 0);
+            LOG.info("shard {}: never rolled, reading from the start in session {}", shard, config.sessionId);
+        }
+        else
+        {
+            builder.resetShard(shard, d - 1, config.sessionId, false);
+            openMain(shard, d - 1);
+            freshAt[shard] = d - 1;
+            LOG.info("shard {}: starting at the day start {} (reading its DayRolled first)", shard, d);
+        }
+        return 1;
+    }
+
+    private void openMain(final int shard, final long from)
+    {
+        streams[shard] = venue.eventStream(shard, from);
+        lastSeqs.set(shard, from);
+        backlog[shard] = true;
+        if (feed != null)
+        {
+            feed.sessionId(builder.newestSession(config.sessionId));
+        }
+    }
+
+    private void primeFanout(final int shard)
+    {
+        if (fanout == null)
+        {
+            return;
+        }
+        final IntArrayList ids = builder.sortedSymbolIds();
+        for (int i = 0; i < ids.size(); i++)
+        {
+            final SymbolBook s = builder.symbol(ids.getInt(i));
+            if (s.shardId == shard)
+            {
+                final int len = snapshotWriter.write(s, snapshotBuffer, 0);
                 fanout.offerSnapshot(snapshotBuffer, 0, len);
             }
         }
+    }
+
+    /** The main reader's position is no longer retained. */
+    private int onTooOld(final int shard)
+    {
+        final EventStreamClient r = streams[shard];
+        final long last = r.lastEventSeq();
+        final long first = r.firstRetainedSeq();
+        r.close();
+        if (freshAt[shard] >= 0 && builder.lastEventSeq(shard) == freshAt[shard])
+        {
+            // the DayRolled of the day start is purged already: read after it, silent until the next roll
+            final long d = freshAt[shard] + 1;
+            builder.resetShard(shard, d, config.sessionId, false);
+            openMain(shard, d);
+            LOG.warn("shard {}: the DayRolled at the day start {} is no longer retained; its symbols are published "
+                + "from the next roll", shard, d);
+            return 1;
+        }
+        metrics.streamTooOld.incrementAndGet();
+        LOG.warn("shard {}: events after {} are no longer retained (first retained {}); restarting at the day start "
+            + "with a new feed session", shard, last, first);
+        openProbes(shard);
+        return 1;
     }
 
     /**
@@ -155,18 +318,33 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
     {
         this.nowNs = nowNs;
         int work = 0;
+        long waiting = 0;
         for (int shard = 0; shard < streams.length; shard++)
         {
             currentShard = shard;
+            if (streams[shard] == null)
+            {
+                work += probe(shard);
+                continue;
+            }
+            if (!builder.anchored(shard))
+            {
+                waiting++;
+            }
             pollNanos = System.nanoTime();
             final long gapsBefore = builder.eventGaps();
             final int n = streams[shard].poll(handler, config.pollLimit);
+            if (n == 0 && streams[shard].isTooOld())
+            {
+                work += onTooOld(shard);
+                continue;
+            }
             if (builder.eventGaps() != gapsBefore)
             {
                 throw new IllegalStateException("shard " + shard + " event stream is not contiguous with this publisher's "
                     + "state; refusing to publish inconsistent md_seq (see docs/modules/marketdata.md, Restart)");
             }
-            if (!caughtUp[shard])
+            if (backlog[shard])
             {
                 // Start-up: the first full poll is multicast; while later polls come back full the backlog is
                 // not (suppressCatchUp). Caught up = the stream is connected and a poll came back short. A
@@ -175,11 +353,15 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
                 {
                     suppress[shard] = config.suppressCatchUp;
                 }
-                else if (streams[shard].isConnected())
+                else if (streams[shard].isConnected() && streams[shard].lastEventSeq() >= 0)
                 {
-                    caughtUp[shard] = true;
+                    backlog[shard] = false;
                     suppress[shard] = false;
-                    shardsCaughtUp = shardsCaughtUp + 1; // only this thread writes
+                    if (!caughtUp[shard])
+                    {
+                        caughtUp[shard] = true;
+                        shardsCaughtUp = shardsCaughtUp + 1; // only this thread writes
+                    }
                     LOG.info("shard {} caught up at eventSeq {}", shard, builder.lastEventSeq(shard));
                 }
             }
@@ -189,6 +371,7 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
             }
             work += n;
         }
+        metrics.shardsWaitingForRoll.set(waiting);
         metrics.events.set(builder.eventsProcessed());
         work += serveSnapshotRequests();
         if (feed != null)
@@ -232,6 +415,17 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
         if (fanout != null)
         {
             fanout.offerSequenced(buffer, offset, length);
+        }
+    }
+
+    @Override
+    public void onSessionStart(final int shardId, final long sessionId)
+    {
+        metrics.sessionsStarted.incrementAndGet();
+        LOG.info("shard {}: feed session {} started", shardId, sessionId);
+        if (feed != null)
+        {
+            feed.sessionId(builder.newestSession(config.sessionId));
         }
     }
 
@@ -388,9 +582,20 @@ public final class MarketDataEngine implements BookBuilder.Output, AutoCloseable
         }
         if (streams != null)
         {
-            for (final EventStreamClient s : streams)
+            for (int i = 0; i < streams.length; i++)
             {
-                s.close();
+                if (streams[i] != null)
+                {
+                    streams[i].close();
+                }
+                if (probeDay[i] != null)
+                {
+                    probeDay[i].reader.close();
+                }
+                if (probeLatest[i] != null)
+                {
+                    probeLatest[i].reader.close();
+                }
             }
         }
     }

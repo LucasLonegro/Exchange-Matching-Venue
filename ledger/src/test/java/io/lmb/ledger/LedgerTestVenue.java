@@ -108,6 +108,12 @@ final class LedgerTestVenue implements VenueClients
         order(shard, symbolId, buyer, Side.BUY, price, qty);
     }
 
+    /** Retention purges every event so far: the next one is the first retained. */
+    void purgeBeforeNextEvent(final int shard)
+    {
+        venue.purgeBefore(shard, venue.eventCount(shard) + 1);
+    }
+
     long eventCount(final int shard)
     {
         return venue.eventCount(shard);
@@ -128,7 +134,7 @@ final class LedgerTestVenue implements VenueClients
     @Override
     public EventStreamClient eventStream(final int shardId, final long fromEventSeq)
     {
-        return venue.eventStream(shardId, fromEventSeq == LATEST ? LATEST : Math.max(0, fromEventSeq - rewind));
+        return venue.eventStream(shardId, fromEventSeq < 0 ? fromEventSeq : Math.max(0, fromEventSeq - rewind));
     }
 
     @Override

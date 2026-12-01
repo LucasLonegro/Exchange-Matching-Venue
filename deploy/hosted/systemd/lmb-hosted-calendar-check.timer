@@ -1,0 +1,10 @@
+# Every day in December (the yearly holiday load, docs/operations.md 4.9).
+[Unit]
+Description=LMB hosted: December check of next year's trading calendar
+
+[Timer]
+OnCalendar=*-12-* 09:00:00 Europe/Paris
+Persistent=true
+
+[Install]
+WantedBy=timers.target

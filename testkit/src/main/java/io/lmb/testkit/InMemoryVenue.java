@@ -5,6 +5,8 @@ import io.lmb.api.EventStreamClient;
 import io.lmb.api.ShardStateMachine;
 import io.lmb.api.TimerScheduler;
 import io.lmb.api.VenueClients;
+import io.lmb.sbe.DayRolledDecoder;
+import io.lmb.sbe.MessageHeaderDecoder;
 import org.agrona.DirectBuffer;
 import org.agrona.concurrent.UnsafeBuffer;
 
@@ -70,6 +72,21 @@ public final class InMemoryVenue implements VenueClients
         shards[shardId].dropCount = n;
     }
 
+    /**
+     * Simulates event retention: events before {@code firstRetainedSeq} are no longer served. Readers
+     * positioned before it report {@link EventStreamClient#isTooOld()} and deliver nothing.
+     */
+    public void purgeBefore(final int shardId, final long firstRetainedSeq)
+    {
+        shards[shardId].purgeBefore(firstRetainedSeq);
+    }
+
+    /** eventSeq of the shard's latest DayRolled event (0 if it never rolled): its day start. */
+    public long dayStart(final int shardId)
+    {
+        return shards[shardId].dayStart();
+    }
+
     /** Number of events emitted so far by the shard. */
     public long eventCount(final int shardId)
     {
@@ -124,10 +141,11 @@ public final class InMemoryVenue implements VenueClients
     public EventStreamClient eventStream(final int shardId, final long fromEventSeq)
     {
         final Shard shard = shards[shardId];
-        final long start = fromEventSeq == LATEST ? shard.eventCount() : fromEventSeq;
+        final long start = shard.resolve(fromEventSeq);
         return new EventStreamClient()
         {
             private long last = start;
+            private boolean tooOld;
 
             public int shardId()
             {
@@ -136,6 +154,12 @@ public final class InMemoryVenue implements VenueClients
 
             public int poll(final EventHandler handler, final int limit)
             {
+                if (last + 1 < shard.firstRetainedSeq())
+                {
+                    tooOld = true;
+                    return 0;
+                }
+                tooOld = false;
                 int n = 0;
                 while (n < limit)
                 {
@@ -161,6 +185,16 @@ public final class InMemoryVenue implements VenueClients
                 return true;
             }
 
+            public boolean isTooOld()
+            {
+                return tooOld;
+            }
+
+            public long firstRetainedSeq()
+            {
+                return tooOld ? shard.firstRetainedSeq() : 0;
+            }
+
             public void close()
             {
             }
@@ -177,7 +211,10 @@ public final class InMemoryVenue implements VenueClients
         private final ShardStateMachine machine;
         private final List<byte[]> events = new ArrayList<>();
         private final TreeMap<Long, List<Long>> timersByDeadline = new TreeMap<>();
+        private final MessageHeaderDecoder headerDecoder = new MessageHeaderDecoder();
         private long logPosition;
+        private long dayStart;
+        private long firstRetained = 1;
         private volatile boolean available = true;
         private volatile int dropCount;
 
@@ -196,6 +233,48 @@ public final class InMemoryVenue implements VenueClients
             final byte[] copy = new byte[length];
             buffer.getBytes(offset, copy);
             events.add(copy);
+            headerDecoder.wrap(buffer, offset);
+            if (headerDecoder.templateId() == DayRolledDecoder.TEMPLATE_ID)
+            {
+                dayStart = events.size();
+            }
+        }
+
+        synchronized void purgeBefore(final long seq)
+        {
+            firstRetained = Math.max(firstRetained, seq);
+        }
+
+        synchronized long firstRetainedSeq()
+        {
+            return firstRetained;
+        }
+
+        synchronized long dayStart()
+        {
+            return dayStart;
+        }
+
+        /** The afterSeq a reader starts from, resolving LATEST, DAY_START and EARLIEST like a member does. */
+        synchronized long resolve(final long from)
+        {
+            if (from == LATEST)
+            {
+                return events.size();
+            }
+            if (from == DAY_START)
+            {
+                return Math.max(dayStart, firstRetained - 1);
+            }
+            if (from == EARLIEST)
+            {
+                return firstRetained - 1;
+            }
+            if (from < 0)
+            {
+                throw new IllegalArgumentException("fromEventSeq must be >= 0, LATEST, DAY_START or EARLIEST: " + from);
+            }
+            return from;
         }
 
         synchronized boolean offer(final DirectBuffer buffer, final int offset, final int length)

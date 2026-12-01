@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Hosted profile, nightly after the day roll (lmb-hosted-pgdump.timer, runs as postgres): one consistent
+# custom-format dump of the venue database (control plane, access, ledger and trade store tables) plus the
+# roles, then keeps the newest LMB_BACKUP_KEEP (14) of each. Restore: docs/operations.md 2.5.
+set -euo pipefail
+DIR="${LMB_BACKUP_DIR:-/var/backups/lmb}"
+DB="${LMB_BACKUP_DB:-lmb}"
+KEEP="${LMB_BACKUP_KEEP:-14}"
+umask 077
+mkdir -p "$DIR"
+ts=$(date +%Y%m%d-%H%M)
+
+pg_dump -Fc -d "$DB" -f "$DIR/.$DB-$ts.dump.tmp"
+pg_restore -l "$DIR/.$DB-$ts.dump.tmp" > /dev/null   # readable archive, or fail loudly
+mv "$DIR/.$DB-$ts.dump.tmp" "$DIR/$DB-$ts.dump"
+pg_dumpall --globals-only -f "$DIR/.globals-$ts.sql.tmp"
+mv "$DIR/.globals-$ts.sql.tmp" "$DIR/globals-$ts.sql"
+echo "dumped $DB to $DIR/$DB-$ts.dump ($(du -h "$DIR/$DB-$ts.dump" | cut -f1))"
+
+for pattern in "$DB-*.dump" "globals-*.sql"; do
+  # names sort by time; delete all but the newest KEEP
+  # shellcheck disable=SC2012,SC2086
+  ls -1 "$DIR"/$pattern 2>/dev/null | sort | head -n -"$KEEP" | while read -r old; do rm -f -- "$old"; echo "removed $old"; done
+done

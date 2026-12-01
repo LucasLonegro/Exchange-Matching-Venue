@@ -13,7 +13,11 @@ capacity planning, and how to test latency and correctness under failure. The co
 1. [Local system](#1-local-system)
 2. [Production shape](#2-production-shape)
 3. [Monitoring and SLOs](#3-monitoring-and-slos)
-4. [Runbooks](#4-runbooks)
+4. [Runbooks](#4-runbooks): [start of day](#41-start-of-day), [end of day](#42-end-of-day),
+   [rolling restart](#43-rolling-restart--release-of-a-shard), [failover](#44-leader-failover-and-leader-placement),
+   [dead member](#45-replacing-a-dead-member), [halt](#46-halting-a-symbol-or-the-market),
+   [cutover](#47-hot-symbol-cutover-moving-a-symbol-to-another-shard), [teams and keys](#48-teams-members-and-keys),
+   [calendar](#49-trading-calendar-yearly-holidays-and-missed-days), [after a lost day](#410-after-a-lost-day)
 5. [DR activation and the honest RPO](#5-dr-activation-and-the-honest-rpo)
 6. [Capacity planning](#6-capacity-planning)
 7. [Testing latency and correctness under failure](#7-testing-latency-and-correctness-under-failure)
@@ -247,6 +251,87 @@ uses) on a Temurin 21 JRE, non-root, `tini` as PID 1. `Dockerfile.aeronmd` build
 driver 1.54.2. Build from the repository root after `./mvnw -DskipTests install`:
 `docker build -f deploy/docker/Dockerfile -t lmb:<version> .`
 
+### 2.5 Small hosted profile: `deploy/hosted/`
+
+The student exchange on ONE Linux VM (about 8 vCPU / 16 GB, systemd, Postgres on the same host; no Kubernetes,
+PTP, isolated cores or kernel tuning), unattended for months. Hand-written, no renderer: `topology-hosted.properties`
+holds every non-secret key (all services read it through `Topology`), `etc/lmb.env` the heaps, `etc/aeronmd/common.env`
+the drivers; `python3 deploy/hosted/check.py` checks it (keys exist in `src/main`, memory fits, ports unique,
+units and executables exist, scripts parse).
+
+**Shape.** 1 shard x 3 members as separate processes (`lmb@node-0-{0,1,2}`, base ports 20000/20100/20200), plus
+`access-0`, `controlplane-0`, `gateway-0`, `marketdata-0`, `ledger-0`, `posttrade-0`; each with its own Aeron C driver
+(`lmb-aeronmd@`, SHARED thread, backoff idle, 1 MB sparse terms, MTU 1408). A member crash or a rolling restart of
+the members keeps a quorum. Members sync the archive and the log (`fileSyncLevel=1`: all three die together with the
+VM). Spreading the members over three VMs is a topology change: `lmb.shard.0.member.M.host` and `LMB_CLIENT_HOST`
+per VM. Public: 9100 (gRPC TLS), 9200 (FIX TLS, `lmb-fix-tls.service` -> Artio on 127.0.0.1:9201), 9510 (market
+data gRPC), 9800 (drop copy); everything else loopback or firewalled.
+
+| Instance | Heap (`etc/lmb.env`) | GC |
+|---|---|---|
+| node-0-0, -1, -2 | 1g each | ZGC |
+| gateway-0 | 1g | ZGC |
+| marketdata-0 | 512m | ZGC |
+| controlplane-0, ledger-0 | 512m each | G1 |
+| posttrade-0 | 768m | G1 |
+| access-0 | 256m | G1 |
+| **sum** | **6.5 GB** + 9 x ~0.35 GB non-heap + Aeron < 0.5 GB + Postgres ~2 GB + OS = ~13.7 GB | |
+
+**Start order** (drop-ins `systemd/lmb@<instance>.service.d/hosted.conf`; each "after" waits for `LMB_READY` via
+`lmb-wait-ready`): each driver before its process; the three members and `access-0` (after Postgres) in parallel;
+then `controlplane-0`; then `gateway-0`, `marketdata-0`, `ledger-0`, `posttrade-0`. `Restart=on-failure` everywhere
+(the log-behind watchdog's exit 3 relies on it). Members keep the bare-metal limit (3 restarts in 10 min); the other
+services restart forever (10 s). `lmb-hosted-revive.timer` (06:00 Paris) logs and resets failed `lmb@`/`lmb-aeronmd@`
+units and starts `lmb.target` again, so a member that gave up overnight is back before pre-open.
+
+**Install.**
+1. Release at `/opt/lmb/releases/<id>` with `/opt/lmb/current` linked to it (the units run `/opt/lmb/current/bin`;
+   `scripts/lmb-upgrade` switches the link, 4.3) (`lib/`, `deploy/`, `scripts/`, `bin/` = `deploy/bin/*` + `aeronmd` built as in
+   `deploy/docker/Dockerfile.aeronmd`); JDK 21 as `java`; Postgres 16 with role and database `lmb`.
+2. `deploy/hosted/install.sh` (root; `--dry-run` prints): user `lmb`, `/var/lib/lmb`, `/var/log/lmb`, `/etc/lmb/*`,
+   `/var/backups/lmb`, reused units `lmb@.service`, `lmb-aeronmd@.service`, `lmb.target`, `lmb-fix-tls.service` (no
+   PTP or pinning units: `lmb.target`'s `Wants=` on them is a no-op), drop-ins, timers, journald and logrotate config;
+   enables the 9 instances, `lmb.target` and the timers.
+3. Secrets per `etc/secrets.env.example` (`/etc/lmb/<service>.env` root:lmb 0640, operator hashes, `calendar.token`,
+   TLS pair); then `systemctl start lmb.target`; load holidays (4.9).
+
+**Disk growth for months.**
+
+| Grows | Bound | Key / unit |
+|---|---|---|
+| Raft log + snapshots (`/var/lib/lmb/cluster-node/shard-0-member-M`) | log from the day snapshot 3 rolls back; older snapshots deleted; whole 16 MB segments | `lmb.cluster.log.retainDays=3`, `lmb.archive.segmentLength=16m` |
+| Event stream recordings (per member) | closed day segments of the last 10 trading days | `lmb.events.retention.days=10` |
+| Gateway Artio (`gateway-0/fix/{archive,logs}`) | nothing in Artio or the gateway prunes it: one trading day | `lmb-hosted-fix-reset.timer` (19:45 Paris Mon-Fri) |
+| Drop copy Artio (`posttrade/0/dropcopy/{archive,logs}`) | same; `dropcopy.ckpt` (cursors) kept | same timer |
+| Drop copy cursors | clients offline > 30 days dropped | `lmb.posttrade.dropcopy.cursorRetentionDays=30` |
+| Surveillance day files (`posttrade/0/surveillance-<date>.jsonl`) | gzip after 2 days, delete after 60 (never the open file) | `lmb-hosted-prune.timer` (`LMB_PRUNE_GZIP_DAYS`, `_KEEP_DAYS`) |
+| Ledger statements (`ledger/0/statements/<date>/`) | unbounded, a few kB per firm per day | none (kept for the students) |
+| Postgres (trade store, ledger rows) | unbounded, small (one row per trade / firm-symbol-day) | none; control plane command log `commandRetentionMs` (24 h) |
+| Backups (`/var/backups/lmb`) | newest 14 dumps | `LMB_BACKUP_KEEP` in `lmb-hosted-pgdump.service` |
+| Process logs (journal) | 2 GB, 30 days | `/etc/systemd/journald.conf.d/lmb.conf` |
+| GC logs (`/var/log/lmb/<name>-gc.log*`) | 5 x 20 MB per JVM | `LMB_GC_LOG_FILES`, `LMB_GC_LOG_SIZE` (`lmb-service`) |
+| `fix-tls.log` | 14 days, 100 MB each | `/etc/logrotate.d/lmb` |
+| Aeron dirs (`/dev/shm/aeron-*`) | deleted at driver start and stop | `lmb-aeronmd@.service` |
+
+**FIX sequence numbers restart every trading day** (the nightly reset): FIX clients log on with ResetSeqNumFlag(141)=Y
+or 1. gRPC sessions and drop copy cursors are unaffected beyond a reconnect. Disable the timer for `cycleSec` soaks.
+
+**Backups.** `lmb-hosted-pgdump.timer` (20:15 Paris, `Persistent=true`): `pg_dump -Fc lmb` (control plane, access,
+ledger and trade store tables) + `pg_dumpall --globals-only`, verified with `pg_restore -l`, newest 14 kept. Restore:
+stop `lmb@controlplane-0 lmb@access-0 lmb@ledger-0 lmb@posttrade-0`; `pg_restore --clean --if-exists -d lmb
+/var/backups/lmb/lmb-<ts>.dump` (as postgres); start them. The ledger and the trade store resume from their restored
+cursors and re-read the events since (within the 10-day event retention; beyond it they log a gap); control plane
+changes after the dump (reference data, calendar overrides, teams) are lost. Copy the dumps off the VM yourself.
+
+**Calendar.** Paris time (`lmb.controlplane.calendar.zone=Europe/Paris`; timers use `Europe/Paris` too). Holidays:
+`lmb-calendar holidays --year <next>` each December (4.9); `lmb-hosted-calendar-check.timer` fails the unit every
+day in December (`systemctl --failed`, journal error) until next year has overrides.
+
+**Not covered.** The VM is a single point of failure (members, Postgres, the disk): no DR, no off-host backup copy, no
+ClusterBackup, replayer or consolidator; recovery from a lost VM = new VM + last dump + empty cluster. No monitoring
+stack (metrics ports are on loopback; scrape them with your own Prometheus). Not run on a real VM yet (only
+`check.py` and the prune script were exercised).
+
 ---
 
 ## 3. Monitoring and SLOs
@@ -276,6 +361,10 @@ dashboard and scrape configurations generated from a topology file. Alerts and t
 Quantiles are per process (HdrHistogram over a window); they are aggregated across processes with
 `max`, never averaged.
 
+Severities: `page` (wake someone), `warning` (look the same day), `info` (the venue recovered by itself; read it
+the next morning). Missed days and purged event ranges are alerted on per component (runbook 4.10); one-off
+events are counted over 24 h, so their alerts stay up through the next trading day.
+
 ---
 
 ## 4. Runbooks
@@ -297,7 +386,8 @@ cp() { curl -fsS -H "X-LMB-Admin-Token: $(cat ~/.lmb/controlplane-token)" "$@"; 
    (`lmb:shard_leaders`, `LmbLeaderOutsidePreferredZone` silent). Steer leaders if needed (4.4).
 3. Replayers report zero divergence for the previous day's log (`lmb:replay_divergence`).
 4. Control plane: exactly one lock holder (`lmb_controlplane_is_leader` sums to 1). `cp $CP/api/status`,
-   `cp $CP/api/shards` (all connected), `cp $CP/api/calendar` shows today's session.
+   `cp $CP/api/shards` (all connected, every `tradingDate` today's), `scripts/lmb-calendar list --year $(date +%Y)`
+   shows today if it is a holiday or a half day (4.9).
 5. Reference data: `cp $CP/api/symbols`, `cp $CP/api/limits`; budget allocation `cp $CP/api/budgets`
    sums to at most each firm's limit.
 6. Consolidators: every external venue non-stale; NBBO reference prices flowing per symbol.
@@ -313,26 +403,88 @@ cp() { curl -fsS -H "X-LMB-Admin-Token: $(cat ~/.lmb/controlplane-token)" "$@"; 
    `END_OF_DAY`).
 2. Wait for post-trade sink lag 0 on every sink and shard (drop copy, Kafka, WORM, ClickHouse). After the
    DayRollover below, the ledger writes the day's statements once every shard has rolled
-   (`ledger_statement_day`, `<statementsDir>/<yyyymmdd>/`).
+   (`ledger_statement_day`, `<statementsDir>/<yyyymmdd>/`). A shard that is down or behind holds them back:
+   `lmb_ledger_statement_dates_waiting{shard}` > 0, log `statements for trading date D wait on shard(s) N`
+   (`LmbLedgerStatementsLate` after 30 min). Nothing to do: they are written once it rolls, its missed dates
+   get `CARRIED` lines.
 3. Reconcile: trade count and notional per shard from the event stream = ClickHouse = clearing file;
-   drop-copy sequence complete per firm.
-4. Take a snapshot on every shard (Aeron `ClusterTool <cluster-dir> snapshot` on the leader, or the
-   control plane's day roll which follows it), then `cp -X POST $CP/api/dayroll` (DayRollover: dedupe,
-   intraday risk and positions cleared, symbols PRE_OPEN).
-5. Replayers finish the day with zero divergence; WORM upload of the day's log segments confirmed (object
-   lock retention set). Only then may archive segments older than the latest snapshot be purged locally.
-6. Maintenance (OS, JVM, releases) happens after this point, one member at a time (4.3).
+   drop-copy sequence complete per firm. Surveillance (file mode) writes one file per trading day,
+   `<stem>-<yyyymmdd>.jsonl`, complete once the next day's exists; its first lines are `DayFile` records (one per
+   shard, the cursor at the switch: not events) and `Gap` records mark purged ranges. Only the newest file is read
+   at start, so older ones can be archived. Drop copy prunes by itself the cursors of clients offline longer than
+   `lmb.posttrade.dropcopy.cursorRetentionDays` (30; they come back as new clients, from the day start).
+4. At the calendar's DAY_ROLL the control plane sends DayRollover to every shard (orders expired, dedupe and
+   intraday risk cleared, positions carried, symbols PRE_OPEN, the day-start header written). Each shard's
+   leader then takes a snapshot by itself (`lmb.cluster.snapshotOnDayRoll`; check
+   `lmb_cluster_day_snapshot_date` equals the new date on every shard, `lmb_cluster_day_snapshots_missed`
+   unchanged). By hand, only if that failed: `ClusterTool <cluster-dir> snapshot` on the leader, and
+   `cp -X POST $CP/api/dayroll` if a shard did not roll.
+5. Ledger at each shard's day start: positions are compared with the header's `PositionCarried`. A difference
+   is a `ledger_reconciliation` row: `adjusted` = false is a bug to report (`LmbLedgerReconciliationMismatch`;
+   the ledger keeps its own), `adjusted` = true is an adoption after a gap. A statement date inside a gap has
+   `gap` = true and a `gaps.txt` in its directory (ranges in `ledger_gap`): those statements miss the lost
+   events; tell the firms.
+6. Replayers finish the day with zero divergence. Each member then purges by itself the Raft log and event
+   segments older than the retained days (`lmb.cluster.log.retainDays`, `lmb.events.retention.days`;
+   `lmb_cluster_log_start_position` moves forward, `lmb_cluster_log_purge_failures` unchanged). Set those keys
+   only once the overnight upload of the day's log segments is in place (object lock retention set); until then
+   keep them 0 and purge by hand after the upload.
+7. Maintenance (OS, JVM, releases) happens after this point, one member at a time (4.3).
 
 ### 4.3 Rolling restart / release of a shard
 
-Followers first, leader last, one member at a time, never in market hours unless forced:
-stop follower -> upgrade -> start -> wait until it has caught up (`lmb:replication_lag_bytes` ~ 0 and
-`lmb_cluster_last_event_seq` equal to the leader's) -> next follower -> then stop the leader (one
-election, < 2 s) -> upgrade -> start. On Kubernetes (`OnDelete`): `kubectl delete pod lmb-shard-S-M`
-in that order. A release that changes the state machine's behaviour must not be mixed within a shard:
-determinism means every member must produce identical output for the same log, so behaviour changes are
-released at end of day with all members of a shard restarted on the new version before the next open,
-and validated by the replayer against the previous day's log first.
+Releases are directories (`bin/ lib/ ...`); the live one is a symlink on each host
+(`LMB_UPGRADE_LINK`, default `/opt/lmb/current -> /opt/lmb/releases/<id>`). Rule: a release that changes
+the state machine's behaviour must not be mixed within a shard (determinism: every member produces identical
+output for the same log), so releases happen after the day roll, every member of a shard is on the new build
+before the next open, and the new build is validated by the replayer first. `scripts/lmb-upgrade` does it:
+
+```bash
+scripts/lmb-upgrade /opt/lmb/releases/<id> --dry-run   # preconditions + plan, changes nothing
+scripts/lmb-upgrade /opt/lmb/releases/<id>             # run, or continue a recorded run
+scripts/lmb-upgrade /opt/lmb/releases/<id> --rollback  # roll back a recorded run
+```
+
+1. **Preconditions** (else exit 1, nothing changed), from every member's metrics endpoint: one leader per
+   shard; every member and shard on the same `lmb_cluster_trading_date` (rolled); a member reports
+   `lmb_cluster_day_snapshot_date` == that date (the gauge is per process: 0 on a member restarted since);
+   `lmb_cluster_last_event_seq` and `lmb_cluster_commit_position` equal to the leader's; now before
+   `LMB_UPGRADE_DEADLINE` (HH:MM on the trading date, `LMB_UPGRADE_TZ` Europe/Paris; set it to the pre-open)
+   minus `LMB_UPGRADE_MARGIN_SEC` (1800). Before the roll the trading date is today and the deadline has passed.
+2. **Verification with the new build**, per shard: a follower's member directory is copied
+   (`cp -a --reflink=auto`) to `LMB_UPGRADE_SCRATCH` on its host and the new release's
+   `VerifyMain <copy> --from-snapshot --shard S` must print `OK ... from snapshot at` and exit 0: it loads the
+   latest snapshot (the day snapshot; no snapshot versioning, so an unreadable format shows here) and replays
+   to the end identically. Failure: exit 1, nothing changed.
+3. **Switch**, per shard: followers (member order), then the leader (one election); for each, the link on its
+   host is swapped atomically, `systemctl restart lmb@node-S-M`, `lmb-wait-ready`, then caught up (its
+   lastEventSeq and commit position equal to the leader's within `LMB_UPGRADE_CATCHUP_SEC`) before the next.
+   Then `LMB_UPGRADE_SERVICES` (`instance[@host]`, in order). Exit 0.
+4. **Rollback** when a member fails to restart, to become ready or to catch up, or no step can start before
+   deadline - margin: links back to the recorded old release, then every unit that was (being) switched is
+   restarted on it, per shard followers first and leader last (leader as of then), then the services. Exit 2.
+   If a rollback restart fails too: exit 3, state kept; fix that member and re-run with `--rollback`.
+5. **State file** (`LMB_UPGRADE_STATE`, `/var/lib/lmb/upgrade/state`; one run at a time, `flock`): new/old
+   release, deadline, the old link target per host, `started`/`done`/`reverted` per unit. A re-run after a crash
+   continues (skipping `done` units) or, past the deadline or mid-rollback, rolls back. Archived as
+   `state.done.<ts>` or `state.rolledback.<ts>`. To undo a finished upgrade: `lmb-upgrade <old-release>`.
+
+Hosts are reached with `LMB_UPGRADE_REMOTE` (`ssh -o BatchMode=yes {host}`; `LMB_UPGRADE_LOCAL_HOSTS` run
+locally), units with `LMB_UPGRADE_SYSTEMCTL`, readiness with `LMB_UPGRADE_WAIT_READY`, verification with
+`LMB_UPGRADE_VERIFY` (all overridable; the header of the script lists every variable). Members and hosts
+come from `LMB_TOPOLOGY`. Rehearsal without JVMs: `scripts/testing/test-lmb-upgrade` (stubs in
+`scripts/testing/stub-upgrade-env`).
+
+Gaps: units sharing a host share its link (the systemd units run `/opt/lmb/current/bin`):
+a unit there that crash-restarts during the run starts on the new build early. `VerifyMain` does not print the
+trading date of the snapshot it loaded; the script relies on precondition 1 (day snapshot taken) and on
+`--from-snapshot` taking the latest one.
+
+Manual fallback (same order), one member at a time: stop follower -> switch its link -> start -> wait until
+caught up (`lmb:replication_lag_bytes` ~ 0, `lmb_cluster_last_event_seq` equal to the leader's) -> next
+follower -> leader (one election, < 2 s). Validate first with `VerifyMain <copy of a follower dir>
+--from-snapshot` run from the new release. Kubernetes (`OnDelete`): `kubectl delete pod lmb-shard-S-M` in that
+order. Never in market hours unless forced.
 
 ### 4.4 Leader failover and leader placement
 
@@ -354,11 +506,17 @@ urgent):
 1. Provision a host in the same AZ with the same identity (same host name / DNS, same ports in the
    topology; on Kubernetes delete the PVC and pod of that ordinal so it is rescheduled with a new local
    PV in the same zone).
-2. Start the member with an empty data directory. Aeron Cluster catches it up from the leader (log
-   replication; with a snapshot available it first loads the latest snapshot from a peer's archive,
-   otherwise it replays the whole log). Watch replication lag drop to 0.
-3. Its event stream is materialised by replaying the log (every member records it); confirm
-   `lmb_cluster_last_event_seq` matches the leader.
+2. Start the member with an empty data directory. If the peers still hold the whole log, Aeron Cluster catches
+   it up from the leader. If they purged part of it (`log.retainDays`), the member re-seeds itself at start
+   (`lmb.cluster.log.seedFromPeers`, `LogSeeder`: it copies the peers' latest snapshot and the log after it,
+   `lmb_cluster_reseeded` increments), then joins. Watch replication lag drop to 0.
+3. Its event stream is materialised by replaying the log after that snapshot, so it serves only events after it
+   (older requests get TOO_OLD there and go to the peers); confirm `lmb_cluster_last_event_seq` matches the
+   leader.
+   The same re-seed covers a member that was stopped or cut off for longer than the retained log: at start it
+   re-seeds; if it was running all along, the log-behind watchdog (`lmb.cluster.log.behindCheckSec`,
+   `lmb_cluster_log_behind_peers`) makes `ClusterNodeMain` exit with status 3 and the service manager restarts
+   it (systemd `Restart=on-failure`; check the restart policy of other runtimes), which re-seeds.
 4. If the member id must change instead (different host), that is a membership change: stop, update the
    topology on every member and client, rolling restart. Avoid it; keep identities stable.
 
@@ -435,6 +593,62 @@ The services read the file at start; restart the access service and control plan
 pick up a new operator (any instance serves either API). The service token (`access-service-token`) is shared by
 the access service, gateways and post-trade: rotate it by updating the secret and restarting all three
 (gateways keep their snapshot meanwhile, so the order path is unaffected).
+
+### 4.9 Trading calendar: yearly holidays and missed days
+
+The default calendar is Paris time, Mon-Fri: pre-open 07:00, opening auction 07:15, continuous 09:00, closing
+auction 17:30, close 17:35, day roll 19:00 (docs/modules/controlplane.md). Holidays and half days are per-date
+overrides, loaded once a year (in December, for the next year) with `scripts/lmb-calendar` (python3, no dependencies;
+`LMB_CONTROLPLANE_URL`, `LMB_CONTROLPLANE_TOKEN[_FILE]`):
+
+| Task | Command |
+|---|---|
+| Preview, then load next year's Euronext Paris closures (1 Jan, Good Friday, Easter Monday, 1 May, 25-26 Dec) and half days (24 and 31 Dec: closing auction 14:00, close 14:05) | `lmb-calendar holidays --year 2027 --dry-run`, then without `--dry-run` (idempotent; weekend dates skipped) |
+| See the overrides | `lmb-calendar list --year 2027` |
+| Extra closure / special hours | `lmb-calendar set 20270614 --closed --note "..."`, `lmb-calendar set <date> --close-auction 15:00 --close 15:05` |
+| Back to the defaults | `lmb-calendar delete <date>` |
+
+**After a missed or lost day** (control plane, a shard or the whole venue down for one or several trading days, a
+day roll missed): nothing to do by hand. When the control plane leads again and a shard is reachable, a shard whose
+trading date is older than the calendar's is rolled straight to the current date, whatever the time (its resting
+orders expire, positions carry over), then the calendar or enforcement opens it at the current phase. Until its roll
+nothing opens it. Watch for it: WARN `shard N rolled late ... (K trading days skipped)` in the control plane log,
+`lmb_controlplane_late_day_rolls` / `lmb_controlplane_skipped_trading_days` per shard, and
+`lmb_controlplane_shard_trading_date` against `lmb_controlplane_calendar_trading_date`. A manual `POST /api/dayroll`
+is refused while a calendar timer is still to fire on that shard (within `leadMs`, 5 min, of a phase).
+
+**Soak tests only**: `lmb.controlplane.calendar.cycleSec=36` makes every 36 s a trading day (100 days an hour) with
+real day rolls, closes and statements; refused unless `lmb.controlplane.allowDefaultTokens=true`.
+
+### 4.10 After a lost day
+
+A trading day is lost when the venue or a component is down for one or several trading days, a day roll is
+missed, or a day's events are no longer retained (`lmb.events.retention.days`). Nothing is restarted or edited by
+hand; every component comes back at the next trading day by itself:
+
+- **Shards**: rolled late, straight to the calendar's date (orders expire, positions carry over), then opened at the
+  current phase (4.9). A stale calendar timer is refused (`EXPIRED_TRANSITION`), never replayed.
+- **Members**: one whose log ends before its peers' log start is re-seeded from a snapshot at start
+  (`lmb_cluster_reseeded` = 1); a running one exits with status 3 and systemd restarts it.
+- **Consumers**: a purged cursor reopens at the earliest retained event (control plane, ledger, post-trade sinks,
+  drop copy catch-up) or at the day start (gateway, market data), records the gap and goes on. Purged events are
+  not backfilled; they exist only in the archived log segments (overnight upload).
+
+| Alert (severity) | Means | Check | Do |
+|---|---|---|---|
+| `LmbShardRolledLate` (info) | the control plane rolled a shard outside its scheduled roll | control plane WARN `shard N rolled late`, `lmb:skipped_trading_days:increase24h` | nothing; note the skipped dates |
+| `LmbShardOnStaleTradingDate` (warning) | a shard's date is older than the calendar's for 15 min | `cp $CP/api/shards`, `LmbControlPlaneLockHolders`, `LmbShardNoLeader`, control plane log | bring the shard or control plane back; the late roll follows. `POST /api/dayroll` only if it is refused for no reason (not within 5 min of a phase) |
+| `LmbConsumerStreamTooOld` (info) | `consumer` was down longer than the event retention and skipped the purged events | its log (first retained seq); for the gateway, readiness | nothing; ledger and post-trade alert separately |
+| `LmbDaySnapshotMissed` (warning) | the latest roll has no snapshot on a member, or one was missed / failed in 24 h | node log `day snapshot`, `lmb_cluster_day_snapshot_date`, disk | `ClusterTool <cluster-dir> snapshot` on the leader (4.2 step 4) |
+| `LmbLogPurgeFailing` (warning) | Raft log purge passes fail (retried); disk grows | node log, `lmb_cluster_log_start_position`, disk, permissions | fix the cause; the next pass purges |
+| `LmbMemberLogBehindPeers` (warning) | a running member cannot catch up from its peers' logs | systemd `Restart=on-failure`, the unit's exit status 3, `lmb_cluster_reseeded` | restart it; if re-seeding fails, replace it (4.5) |
+| `LmbLedgerGap` (warning) | the ledger's cursor was purged: `ledger_gap` row, positions adopted at the next day start | `ledger_gap`, `ledger_reconciliation` (`adjusted` = true), statements with `gap` = true / `gaps.txt` | tell the firms which statements miss events |
+| `LmbLedgerReconciliationMismatch` (warning) | a ledger position differs from the matcher's day-start header outside a gap | `ledger_reconciliation` (`adjusted` = false), ledger WARN | report it as a bug with the rows; the ledger keeps its own |
+| `LmbPostTradeSinkGap` (warning) | sink `sink` skipped a purged range | `pt_gap` (trade store), `Gap` records (surveillance file / Kafka), sink log | tell the consumers of that sink (ClickHouse, WORM, clearing) |
+| `LmbDropCopyCursorClamped` (warning) | a drop copy client's cursor was purged; its catch-up starts at the earliest retained event (PossResend=Y) | post-trade WARN with the CompID | tell the firm; the trade store has the missing fills |
+| `LmbMarketDataShardWaitingForRoll` (warning) | the publisher found a shard's day start unreadable; its symbols are silent | publisher WARN `no longer retained` | nothing; the shard's next roll restores them |
+| `LmbMarketDataCheckpointDiscarded` (info) | a publisher checkpoint was older than the day or ahead of the stream | publisher log | nothing (that shard is read from its day start) |
+| `LmbLedgerStatementsLate` (warning) | statements wait on a shard | `lmb_ledger_statement_dates_waiting{shard}` | bring the shard back (4.2 step 2) |
 
 ---
 
@@ -531,6 +745,23 @@ Every run ends with the replayer comparing `CommandApplied.chainHash` for the wh
 reconciliation of the event stream against drop copy, Kafka and ClickHouse (counts and hashes). A
 failure test that only checks "the system came back" is not a correctness test.
 
+**Soak test** (lost days, 4.9-4.10): `scripts/soak-test.sh` runs the real venue without Docker
+(`local-up.sh --shards 1 --members 3`, every service; data `data/soak`, report `data/soak-report/summary.txt`)
+with the compressed calendar (`--cycle-sec`, 36), event retention 2 days, Raft log retention 1 day (64 KB log terms and archive segments, so a light flow
+purges daily) and
+`LoadGeneratorMain` at 10 orders/s, relaunched whenever it ends. Scenarios (`--only <name>`, repeatable):
+`normal` (`--days` 10: one trading day per cycle, day snapshots on every member, ledger days closed and
+statement files, no gap counter moves), `venue-down` (4 cycles: late roll straight to the calendar's date,
+`skipped_trading_days` = the weekdays in between, trading resumes), `cp-down` (both control planes down across a
+close and the next open: no roll meanwhile, then a late roll; `EXPIRED_TRANSITION` lines are counted, not
+failed), `consumers` (ledger, post-trade, then market data A down until every member purged past its cursor:
+gap counted, catches up, same pid a cycle later), `member` (a follower down two rolls until its peers' log
+start passed it: re-seeded or relaunched after exit 3, catches up), `cold` (down and up mid-day, then at the
+roll). The final checks always run: all processes alive, every member and the control plane on the calendar's
+date, no gap counter moved outside the scenario that causes it, replayer divergence 0 and verified up to the
+leader's seq, no `ERROR` line or stack trace in any log (distinct ones in `errors.txt`). Exit 1 on any failed
+check; the data dir is kept then. About 35 min; 13 JVMs plus the load generator, about 2.5 GB.
+
 ---
 
 ## 8. Files
@@ -550,7 +781,11 @@ failure test that only checks "the system came back" is not a correctness test.
 | `deploy/k8s/` | Kubernetes renderer, values, kubelet config, rendered manifests |
 | `deploy/baremetal/` | systemd units (including `lmb-fix-tls.service`), Envoy FIX TLS config, host tuning, tuned profile, sysctl, linuxptp, notes |
 | `scripts/lmb-team` | operator CLI for teams, members, keys and tiers (access service + control plane) |
+| `scripts/lmb-calendar` | operator CLI for calendar overrides; yearly Euronext Paris holiday load (4.9) |
+| `scripts/lmb-upgrade` | overnight release: preconditions, verification with the new build, rolling switch, rollback (4.3) |
+| `scripts/testing/test-lmb-upgrade`, `stub-upgrade-env` | JVM-free rehearsal of `lmb-upgrade` |
 | `deploy/bin/` | production launcher, thread pinning, PTP exporter (used by bare metal and the image) |
+| `deploy/hosted/` | small hosted profile (2.5): topology, env, systemd drop-ins and timers, nightly scripts, `install.sh`, `check.py` |
 
 ---
 
@@ -566,6 +801,12 @@ fallback for a process that ignores SIGTERM, `--wipe`, no leftover processes or 
 leader detection from the Prometheus format with a fake `curl`; `--dry-run` against the real
 distribution (correctly reports which main classes are not built yet); YAML and JSON files parse;
 systemd units pass `systemd-analyze verify` apart from the binaries that do not exist on the build host.
+
+Soak (2026-12-01, `scripts/soak-test.sh`, real JVMs, 1 x 3, cycle 36 s, about 60 trading days in 23 min;
+56 checks, all passed): normal days, whole venue and control plane down (late rolls, skipped days counted),
+ledger, post-trade and market data past the retention (gaps counted, no crash loop), member re-seeded (on
+the shard's trading date and day start at once), cold restarts mid-day and at the roll, replayer clean, no
+ERROR line or stack trace in any log. The soak runs only without Docker: PostgreSQL, Kafka, ClickHouse, MinIO and Envoy are not exercised.
 
 Not verified until the modules land: anything involving real JVMs (actual start-up times, RSS against the
 3 GB budget, that each service honours the `-D` keys passed, that `ClusterTool list-members` output
@@ -597,3 +838,10 @@ must be measured on the target hardware.
    not in `Topology`; production needs them in the topology file to generate network plans.
 7. **Leader exposure.** Leader detection relies on `lmb_cluster_role`; a stdout line on role change
    (`LMB_ROLE <shard> <member> LEADER`) would make drills observable without metrics.
+8. **Lost-day metrics.** `lmb_cluster_day_snapshots_missed`, `_day_snapshot_failures` and `_log_purge_failures`
+   are gauges counting since start; the rules use `increase()` on them (correct across restarts, but promtool
+   lints it): counters would be cleaner. `lmb_gateway_stream_too_old_total` has no `shard` label.
+9. **Artio and surveillance growth (hosted, 2.5).** Nothing in the gateway or post-trade bounds the Artio archive
+   and session logs, nor the surveillance day files; the hosted profile wipes Artio state nightly (FIX sequence
+   reset) and prunes day files from outside. Request in-process bounds (Artio archive pruning below the oldest
+   resendable position, a surveillance retention key) so a crash restart and the nightly reset are the same path.

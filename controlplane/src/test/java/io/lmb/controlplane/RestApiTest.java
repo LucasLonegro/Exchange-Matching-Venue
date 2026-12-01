@@ -25,8 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Full control plane with its own threads, REST on loopback, real time. */
 class RestApiTest
 {
-    private static final int REST_PORT = 36100;
-    private static final int METRICS_PORT = 36101;
+    private static final int REST_PORT = 26100;
+    private static final int METRICS_PORT = 26101;
     private static final String TOKEN = "test-token";
 
     private final ScriptedShard s0 = new ScriptedShard(0, null);

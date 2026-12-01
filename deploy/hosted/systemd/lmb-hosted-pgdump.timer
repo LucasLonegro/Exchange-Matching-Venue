@@ -1,0 +1,11 @@
+# After the day roll (19:00) and the ledger's statements, before the next pre-open (07:00), Paris. Persistent: a
+# night missed while the VM was off runs at boot (pg_dump is an MVCC snapshot; trading is not blocked).
+[Unit]
+Description=LMB hosted: nightly database backup
+
+[Timer]
+OnCalendar=*-*-* 20:15:00 Europe/Paris
+Persistent=true
+
+[Install]
+WantedBy=timers.target

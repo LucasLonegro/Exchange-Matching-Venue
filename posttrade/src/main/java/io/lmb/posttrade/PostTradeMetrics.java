@@ -21,9 +21,11 @@ public final class PostTradeMetrics
     public final AtomicLong tradesStored = new AtomicLong();
     public final AtomicLong fillsStored = new AtomicLong();
     public final AtomicLong storeCommits = new AtomicLong();
+    public final AtomicLong storeGaps = new AtomicLong();
     public final LatencyRecorder storeCommitNs = new LatencyRecorder();
     public final AtomicLong dropCopyMessages = new AtomicLong();
     public final AtomicLong dropCopyReplayed = new AtomicLong();
+    public final AtomicLong dropCopyCursorClamped = new AtomicLong();
     public final AtomicLong dropCopyBackPressure = new AtomicLong();
     public final AtomicLong dropCopyLogonsRejected = new AtomicLong();
     public final AtomicLong dropCopySessions = new AtomicLong();
@@ -45,6 +47,9 @@ public final class PostTradeMetrics
         perSink(r, "lmb_posttrade_sink_restarts", "Sink failures followed by a restart from the durable cursor", true,
             x -> x.restarts.get());
         perSink(r, "lmb_posttrade_sink_up", "1 while the sink is open", false, x -> x.isUp() ? 1 : 0);
+        perSink(r, "lmb_posttrade_sink_gaps", "Holes in a shard's stream (events no longer retained) the sink skipped",
+            true, x -> x.gaps.get());
+        perSink(r, "lmb_posttrade_sink_gap_events", "Events lost in those holes", true, x -> x.gapEvents.get());
         GaugeWithCallback.builder().name("lmb_posttrade_last_event_seq").help("Last eventSeq applied per sink and shard")
             .labelNames("sink", "shard")
             .callback(cb ->
@@ -65,10 +70,14 @@ public final class PostTradeMetrics
         counter(r, "lmb_posttrade_dropcopy_messages", "Drop copy ExecutionReports handed to Artio", dropCopyMessages);
         counter(r, "lmb_posttrade_dropcopy_replayed", "Drop copy ExecutionReports sent while a session caught up",
             dropCopyReplayed);
+        counter(r, "lmb_posttrade_dropcopy_cursor_clamped",
+            "Drop copy catch-ups whose cursor was before the retained events (restarted at the earliest)",
+            dropCopyCursorClamped);
         counter(r, "lmb_posttrade_dropcopy_back_pressure", "Drop copy sends refused by Artio (session re-reads)",
             dropCopyBackPressure);
         counter(r, "lmb_posttrade_dropcopy_logons_rejected", "Drop copy logons refused", dropCopyLogonsRejected);
         gauge(r, "lmb_posttrade_dropcopy_sessions", "Drop copy sessions logged on", dropCopySessions::get);
+        counter(r, "lmb_posttrade_store_gaps", "pt_gap rows committed by the trade store", storeGaps);
         counter(r, "lmb_posttrade_surveillance_records", "Records written to the surveillance sink", surveillanceRecords);
         counter(r, "lmb_posttrade_surveillance_errors", "Surveillance write/produce failures", surveillanceErrors);
     }

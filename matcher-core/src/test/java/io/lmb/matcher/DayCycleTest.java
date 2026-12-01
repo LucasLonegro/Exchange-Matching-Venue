@@ -133,7 +133,7 @@ class DayCycleTest
 
         final List<Ev> roll = h.send(Cmd.dayRoll(3, 20261117));
         final long rollTs = h.now;
-        assertKinds(roll, "STATE", "REF", "DAYROLLED"); // already closed: no second ClosingPrice
+        assertKinds(roll, "STATE", "REF", "DAYROLLED", "SYMDEF", "POSCARRIED", "POSCARRIED"); // already closed: no second ClosingPrice
         assertEquals(rollRef(SYM, 10_020, 9_018, 11_022, rollTs), roll.get(1).text());
         final Symbol s = h.m.symbols.get(0);
         assertEquals(10_020, s.refPrice);
@@ -246,7 +246,7 @@ class DayCycleTest
         h.send(Cmd.state(5, SYM, SymbolState.PRE_OPEN, 0));
         h.send(Cmd.state(6, SYM, SymbolState.CONTINUOUS, 0));
         List<Ev> roll = h.send(Cmd.dayRoll(7, 20261117));
-        assertKinds(roll, "STATE", "REF", "DAYROLLED");
+        assertKinds(roll, "STATE", "REF", "DAYROLLED", "SYMDEF", "POSCARRIED", "POSCARRIED");
 
         // next day: a close, then trading resumes after it; the roll closes the symbol again on the last trade
         h.send(Cmd.state(8, SYM, SymbolState.CONTINUOUS, 0));
@@ -257,7 +257,7 @@ class DayCycleTest
         cross(h, SYM, 10_200, 1);
         h.send(Cmd.limit(SA, cl++, A, SYM, Side.BUY, 10_000, 1));
         roll = h.send(Cmd.dayRoll(12, 20261118));
-        assertKinds(roll, "ER:EXPIRED", "DELTA", "CLOSE", "STATE", "REF", "DAYROLLED");
+        assertKinds(roll, "ER:EXPIRED", "DELTA", "CLOSE", "STATE", "REF", "DAYROLLED", "SYMDEF", "POSCARRIED", "POSCARRIED");
         assertEquals(close(SYM, 10_200, 10_000, 20261117, "LAST_TRADE"), roll.get(2).text());
         assertEquals(rollRef(SYM, 10_200, 9_180, 11_220, h.now), roll.get(4).text());
     }

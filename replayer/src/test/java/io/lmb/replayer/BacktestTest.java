@@ -98,7 +98,7 @@ class BacktestTest
     {
         final List<byte[]> recorded = new ArrayList<>();
         final File memberDir;
-        try (TestShard shard = new TestShard("backtest-shard", 1, 38200))
+        try (TestShard shard = new TestShard("backtest-shard", 1, 28200))
         {
             shard.startAll();
             shard.awaitLeader();

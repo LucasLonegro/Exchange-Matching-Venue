@@ -2,6 +2,7 @@ package io.lmb.replayer;
 
 import io.lmb.sbe.ClosingPriceDecoder;
 import io.lmb.sbe.MessageHeaderDecoder;
+import io.lmb.sbe.PositionCarriedDecoder;
 import io.lmb.sbe.SymbolDefinitionDecoder;
 import io.lmb.sbe.SymbolState;
 import org.agrona.concurrent.UnsafeBuffer;
@@ -55,5 +56,6 @@ class CommandTextTest
     void backtestNamesTheClosingPriceEvent()
     {
         assertEquals("ClosingPrice", Backtest.templateName(ClosingPriceDecoder.TEMPLATE_ID));
+        assertEquals("PositionCarried", Backtest.templateName(PositionCarriedDecoder.TEMPLATE_ID));
     }
 }

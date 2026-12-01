@@ -97,7 +97,7 @@ Instance id `lmb.instance.id`; data under `<lmb.data.dir>/access/<instance>`.
 | `lmb.access.<i>.adminPort` / `.internalPort` / `.metricsPort` | `lmb.access.adminPort` (9750) + i, 9760 + i, 9770 + i | |
 | `lmb.access.adminBindHost` | `127.0.0.1` | the operators' API |
 | `lmb.access.internalBindHost` / `.metricsBindHost` | `0.0.0.0` | |
-| `lmb.access.db.url` / `.user` / `.password` | H2 file under the data dir / `sa` / empty | PostgreSQL in production; tables `access_*` |
+| `lmb.access.db.url` / `.user` / `.password` | H2 file under the data dir / `sa` / empty | PostgreSQL in production; tables `access_*`; an H2 URL without `AUTO_SERVER=TRUE` gets `DB_CLOSE_ON_EXIT=FALSE` (closed by the service, not H2's hook) |
 | `lmb.access.operatorsFile` | unset | operator token hashes; unset: `adminToken` only |
 | `lmb.access.adminToken` | `lmb-local-admin` | single operator token (local) |
 | `lmb.access.serviceToken` | `lmb-local-access` | bearer token of the directory; gateways `lmb.gateway.access.token`, post-trade `lmb.posttrade.access.token` |

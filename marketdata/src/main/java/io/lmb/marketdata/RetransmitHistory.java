@@ -55,6 +55,7 @@ public final class RetransmitHistory
     {
         public long oldestSeq;
         public long lastSeq;
+        public long session;
         public long fromSeq;
         public long toSeq;
         public int count;
@@ -70,6 +71,7 @@ public final class RetransmitHistory
         private int capacity;
         private long oldestSeq; // 0 = empty
         private long lastSeq;
+        private long session;
 
         SymbolHistory(final int symbolId, final int maxCapacity)
         {
@@ -92,9 +94,11 @@ public final class RetransmitHistory
             {
                 throw new IllegalArgumentException("message too large for history slot: " + length);
             }
-            if (oldestSeq == 0 || seq != lastSeq + 1)
+            final long messageSession = MdWire.messageSessionId(buffer, offset);
+            if (oldestSeq == 0 || seq != lastSeq + 1 || messageSession != session)
             {
-                oldestSeq = seq;
+                oldestSeq = seq; // a new feed session (md_seq back to 1) restarts the ring
+                session = messageSession;
             }
             else if (seq - oldestSeq + 1 > capacity)
             {
@@ -123,6 +127,12 @@ public final class RetransmitHistory
             return lastSeq;
         }
 
+        /** Feed session of the messages held (0 if none yet). */
+        public synchronized long session()
+        {
+            return session;
+        }
+
         /**
          * Copies messages fromSeq..min(toSeq, lastSeq, fromSeq + maxCount - 1) into out at outOffset as
          * frames (uint16 length + message). The caller has checked that fromSeq >= oldestSeq; if not, or if
@@ -134,6 +144,7 @@ public final class RetransmitHistory
         {
             range.oldestSeq = oldestSeq;
             range.lastSeq = lastSeq;
+            range.session = session;
             range.fromSeq = fromSeq;
             range.count = 0;
             range.bytes = 0;

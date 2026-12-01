@@ -7,6 +7,9 @@ import io.lmb.api.SnapshotSink;
 import io.lmb.api.TimerScheduler;
 import io.lmb.common.HashChain;
 import io.lmb.sbe.CommandAppliedEncoder;
+import io.lmb.sbe.DayRolledEncoder;
+import io.lmb.sbe.DayRolloverDecoder;
+import io.lmb.sbe.DayRolloverEncoder;
 import io.lmb.sbe.ExecType;
 import io.lmb.sbe.ExecutionReportEncoder;
 import io.lmb.sbe.MessageHeaderDecoder;
@@ -27,6 +30,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Small deterministic machine for the cluster tests. For each command it emits 1..3 ExecutionReports
  * (clOrdId echoed for NewOrder) and a CommandApplied with the hash chain. SymbolStateCommand with
  * effectiveTimeNs > 0 schedules a timer whose firing emits SymbolStateChanged + CommandApplied.
+ * DayRollover to a later trading date emits DayRolled(tradingDate), a stand-in day-start header (two
+ * SymbolStateChanged) and CommandApplied; an earlier or equal date is just a command.
  * Snapshot: a state chunk plus a full-size filler chunk (exercises MAX_CHUNK_LENGTH).
  */
 final class TestMachine implements ShardStateMachine
@@ -54,6 +59,9 @@ final class TestMachine implements ShardStateMachine
     private final SymbolStateChangedEncoder stateChanged = new SymbolStateChangedEncoder();
     private final NewOrderDecoder newOrder = new NewOrderDecoder();
     private final SymbolStateCommandDecoder stateCommand = new SymbolStateCommandDecoder();
+    private final DayRolloverDecoder dayRollover = new DayRolloverDecoder();
+    private final DayRolledEncoder dayRolled = new DayRolledEncoder();
+    private int tradingDate;
     private final HashChain chain = new HashChain();
 
     private EventSink sink;
@@ -108,6 +116,26 @@ final class TestMachine implements ShardStateMachine
             {
                 newOrder.wrapAndApplyHeader(buffer, offset, headerDecoder);
                 clOrdId = newOrder.clOrdId();
+            }
+            else if (templateId == DayRolloverDecoder.TEMPLATE_ID &&
+                dayRolloverAdvances(buffer, offset))
+            {
+                tradingDate = dayRollover.tradingDate();
+                out.setMemory(0, out.capacity(), (byte)0);
+                dayRolled.wrapAndApplyHeader(out, 0, headerEncoder);
+                header(dayRolled.eventHeader());
+                dayRolled.correlationId(dayRollover.correlationId()).tradingDate(dayRollover.tradingDate()).expiredOrders(0);
+                emit(MessageHeaderEncoder.ENCODED_LENGTH + dayRolled.encodedLength());
+                for (int symbol = 1; symbol <= 2; symbol++)
+                {
+                    out.setMemory(0, out.capacity(), (byte)0);
+                    stateChanged.wrapAndApplyHeader(out, 0, headerEncoder);
+                    header(stateChanged.eventHeader());
+                    stateChanged.correlationId(dayRollover.correlationId()).symbolId(symbol).reasonCode(0);
+                    emit(MessageHeaderEncoder.ENCODED_LENGTH + stateChanged.encodedLength());
+                }
+                finish(templateId);
+                return;
             }
             else if (templateId == SymbolStateCommandDecoder.TEMPLATE_ID)
             {
@@ -184,7 +212,8 @@ final class TestMachine implements ShardStateMachine
         b.putLong(16, timersFired, ByteOrder.LITTLE_ENDIAN);
         b.putLong(24, checksum, ByteOrder.LITTLE_ENDIAN);
         b.putBytes(32, chain.current(), 0, HashChain.HASH_LENGTH);
-        sink.write(b, 0, 64);
+        b.putInt(64, tradingDate, ByteOrder.LITTLE_ENDIAN);
+        sink.write(b, 0, 68);
         for (int i = 0; i < SnapshotSink.MAX_CHUNK_LENGTH; i++)
         {
             b.putByte(i, (byte)(i * 7 + eventSeq));
@@ -204,6 +233,7 @@ final class TestMachine implements ShardStateMachine
             final byte[] h = new byte[HashChain.HASH_LENGTH];
             buffer.getBytes(offset + 32, h);
             chain.set(h, 0);
+            tradingDate = buffer.getInt(offset + 64, ByteOrder.LITTLE_ENDIAN);
         }
         else
         {
@@ -251,6 +281,32 @@ final class TestMachine implements ShardStateMachine
     long checksum()
     {
         return checksum;
+    }
+
+    int tradingDate()
+    {
+        return tradingDate;
+    }
+
+    private boolean dayRolloverAdvances(final DirectBuffer buffer, final int offset)
+    {
+        dayRollover.wrapAndApplyHeader(buffer, offset, headerDecoder);
+        return dayRollover.tradingDate() > tradingDate;
+    }
+
+    /** Encodes a DayRollover starting tradingDate (correlationId = tradingDate). */
+    static int dayRollover(final MutableDirectBuffer buffer, final int tradingDate)
+    {
+        return dayRollover(buffer, tradingDate, tradingDate);
+    }
+
+    /** Encodes a DayRollover to tradingDate. */
+    static int dayRollover(final MutableDirectBuffer buffer, final long correlationId, final int tradingDate)
+    {
+        final DayRolloverEncoder e = new DayRolloverEncoder();
+        e.wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
+        e.correlationId(correlationId).tradingDate(tradingDate);
+        return MessageHeaderEncoder.ENCODED_LENGTH + e.encodedLength();
     }
 
     /** Encodes a NewOrder carrying clOrdId. */

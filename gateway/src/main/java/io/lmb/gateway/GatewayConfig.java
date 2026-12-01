@@ -61,7 +61,8 @@ public final class GatewayConfig
     public long sendTimeoutMs = 500;
 
     // event streams
-    public boolean streamFromStart = true;
+    /** Where the live readers start: {@code VenueClients.DAY_START} (default), {@code EARLIEST} or {@code LATEST}. */
+    public long streamStart = io.lmb.api.VenueClients.DAY_START;
     public long bootstrapTimeoutMs = 30_000;
     public int orderCacheMax = 1_000_000;
 
@@ -87,6 +88,17 @@ public final class GatewayConfig
     public long idleMaxParkUs = 1_000;
     public long metricsIntervalMs = 5_000;
     public long shutdownFlushMs = 1_000;
+
+    static long streamStart(final String v)
+    {
+        return switch (v.trim().toUpperCase(java.util.Locale.ROOT))
+        {
+            case "DAY_START" -> io.lmb.api.VenueClients.DAY_START;
+            case "EARLIEST" -> io.lmb.api.VenueClients.EARLIEST;
+            case "LATEST" -> io.lmb.api.VenueClients.LATEST;
+            default -> throw new IllegalArgumentException("lmb.gateway.stream.start must be DAY_START, EARLIEST or LATEST: " + v);
+        };
+    }
 
     public static GatewayConfig fromTopology(final Topology t, final int gatewayId)
     {
@@ -127,7 +139,7 @@ public final class GatewayConfig
         c.inflightMaxAttempts = t.getInt("lmb.gateway.inflight.maxAttempts", c.inflightMaxAttempts);
         c.sendTimeoutMs = t.getLong("lmb.gateway.sendTimeoutMs", c.sendTimeoutMs);
 
-        c.streamFromStart = t.getBool("lmb.gateway.stream.fromStart", c.streamFromStart);
+        c.streamStart = streamStart(t.get("lmb.gateway.stream.start", "DAY_START"));
         c.bootstrapTimeoutMs = t.getLong("lmb.gateway.bootstrapTimeoutMs", c.bootstrapTimeoutMs);
         c.orderCacheMax = t.getInt("lmb.gateway.orderCache.max", c.orderCacheMax);
 

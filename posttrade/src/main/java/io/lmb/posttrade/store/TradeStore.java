@@ -28,6 +28,7 @@ import java.sql.Types;
  * as the rows, and the runner resumes after it. Inserts are additionally idempotent on
  * (shard_id, event_seq) ({@code ON CONFLICT DO NOTHING}), so two instances, or a lost cursor, cannot
  * duplicate rows. Transactions commit every {@code commitIntervalMs} or {@code commitBatch} rows.
+ * Events lost to retention ({@link #onGap}) leave one {@code pt_gap} row, committed with the cursor.
  */
 public final class TradeStore implements PostTradeSink
 {
@@ -49,10 +50,12 @@ public final class TradeStore implements PostTradeSink
     private PreparedStatement insertTrade;
     private PreparedStatement insertFill;
     private PreparedStatement updateCursor;
+    private PreparedStatement insertGap;
     private long[] cursor;
     private boolean[] cursorDirty;
     private int pendingTrades;
     private int pendingFills;
+    private int pendingGaps;
     private long nextCommitMs;
 
     public TradeStore(
@@ -77,7 +80,7 @@ public final class TradeStore implements PostTradeSink
     @Override
     public long[] open(final int shardCount) throws SQLException
     {
-        connection = DriverManager.getConnection(url, user, password);
+        connection = DriverManager.getConnection(jdbcUrl(url), user, password);
         SchemaMigrator.migrate(connection);
         connection.setAutoCommit(false);
         cursor = new long[shardCount];
@@ -125,11 +128,33 @@ public final class TradeStore implements PostTradeSink
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING");
         updateCursor = connection.prepareStatement(
             "UPDATE pt_cursor SET event_seq = ? WHERE consumer = ? AND shard_id = ? AND event_seq < ?");
+        insertGap = connection.prepareStatement(
+            "INSERT INTO pt_gap (consumer, shard_id, last_seq, first_seq, detected_ts_ns) VALUES (?, ?, ?, ?, ?) " +
+            "ON CONFLICT DO NOTHING");
         pendingTrades = 0;
         pendingFills = 0;
+        pendingGaps = 0;
         nextCommitMs = 0;
         LOG.info("trade store open ({}), consumer {}", url, consumer);
         return cursor.clone();
+    }
+
+    /**
+     * Events {@code lastEventSeq+1 .. firstEventSeq-1} are no longer retained: one {@code pt_gap} row, committed
+     * with the cursor of the {@link #onEvent} that follows (a failure before that re-detects the same gap).
+     */
+    @Override
+    public void onGap(final int shardId, final long lastEventSeq, final long firstEventSeq) throws SQLException
+    {
+        LOG.warn("trade store: shard {} events {}..{} are no longer retained; their trades and fills are missing",
+            shardId, lastEventSeq + 1, firstEventSeq - 1);
+        insertGap.setString(1, consumer);
+        insertGap.setInt(2, shardId);
+        insertGap.setLong(3, lastEventSeq);
+        insertGap.setLong(4, firstEventSeq);
+        insertGap.setLong(5, System.currentTimeMillis() * 1_000_000L);
+        insertGap.addBatch();
+        pendingGaps++;
     }
 
     @Override
@@ -248,6 +273,11 @@ public final class TradeStore implements PostTradeSink
         {
             insertFill.executeBatch();
         }
+        final int gaps = pendingGaps;
+        if (gaps > 0)
+        {
+            insertGap.executeBatch();
+        }
         for (int s = 0; s < cursor.length; s++)
         {
             if (cursorDirty[s])
@@ -264,6 +294,8 @@ public final class TradeStore implements PostTradeSink
         java.util.Arrays.fill(cursorDirty, false);
         pendingTrades = 0;
         pendingFills = 0;
+        pendingGaps = 0;
+        metrics.storeGaps.addAndGet(gaps);
         metrics.tradesStored.addAndGet(trades);
         metrics.fillsStored.addAndGet(fills);
         metrics.storeCommits.incrementAndGet();
@@ -302,5 +334,18 @@ public final class TradeStore implements PostTradeSink
             LOG.warn("trade store: close failed", e);
         }
         connection = null;
+    }
+
+    /**
+     * The JDBC URL to connect with: an H2 URL gets {@code DB_CLOSE_ON_EXIT=FALSE} (unless it sets it), so H2's own
+     * JVM shutdown hook does not close the database before this service's shutdown hook made its final commit; the
+     * database closes when the service closes its last connection. Other URLs (PostgreSQL) are unchanged, and so
+     * are H2 URLs with AUTO_SERVER=TRUE (H2 refuses that combination; such a database keeps H2's hook).
+     */
+    public static String jdbcUrl(final String url)
+    {
+        final String u = url.toUpperCase(java.util.Locale.ROOT);
+        return u.startsWith("JDBC:H2:") && !u.contains("DB_CLOSE_ON_EXIT") && !u.contains("AUTO_SERVER=TRUE") ?
+            url + ";DB_CLOSE_ON_EXIT=FALSE" : url;
     }
 }

@@ -9,7 +9,7 @@ PartOf=lmb.target
 [Service]
 Type=simple
 User=lmb
-ExecStart=/usr/local/bin/envoy -c /opt/lmb/deploy/baremetal/envoy/fix-tls.yaml --log-path /var/log/lmb/fix-tls.log --concurrency 1 --disable-hot-restart
+ExecStart=/usr/local/bin/envoy -c /opt/lmb/current/deploy/baremetal/envoy/fix-tls.yaml --log-path /var/log/lmb/fix-tls.log --concurrency 1 --disable-hot-restart
 Restart=always
 RestartSec=2
 # off the gateway's pinned cores

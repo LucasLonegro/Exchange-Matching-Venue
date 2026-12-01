@@ -53,14 +53,16 @@ public final class ControlPlaneConfig
     public boolean enforce = true;
     public long schedulerLeadMs = 5L * 60_000L;
     public long schedulerGraceMs = 3_000;
-    public String calendarZone = "America/New_York";
+    public String calendarZone = "Europe/Paris";
     public String calendarWeekdays = "MON,TUE,WED,THU,FRI";
     public String calPreOpen = "07:00";
-    public String calOpenAuction = "09:25";
-    public String calContinuous = "09:30";
-    public String calCloseAuction = "15:55";
-    public String calClose = "16:00";
-    public String calDayRoll = "18:00";
+    public String calOpenAuction = "07:15";
+    public String calContinuous = "09:00";
+    public String calCloseAuction = "17:30";
+    public String calClose = "17:35";
+    public String calDayRoll = "19:00";
+    /** Testing only: > 0 makes every cycleSec seconds one full trading day (refused unless allowDefaultTokens). */
+    public long calendarCycleSec = 0;
 
     public long allocatorIntervalMs = 250;
     public long allocatorRefreshMs = 1_000;
@@ -119,6 +121,7 @@ public final class ControlPlaneConfig
         c.calCloseAuction = t.get("lmb.controlplane.calendar.closeAuction", c.calCloseAuction);
         c.calClose = t.get("lmb.controlplane.calendar.close", c.calClose);
         c.calDayRoll = t.get("lmb.controlplane.calendar.dayRoll", c.calDayRoll);
+        c.calendarCycleSec = t.getLong("lmb.controlplane.calendar.cycleSec", c.calendarCycleSec);
         c.allocatorIntervalMs = t.getLong("lmb.controlplane.allocator.intervalMs", c.allocatorIntervalMs);
         c.allocatorRefreshMs = t.getLong("lmb.controlplane.allocator.refreshMs", c.allocatorRefreshMs);
         c.allocatorAlpha = Double.parseDouble(t.get("lmb.controlplane.allocator.alpha", Double.toString(c.allocatorAlpha)));

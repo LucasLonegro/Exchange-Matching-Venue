@@ -78,7 +78,7 @@ SymbolDefinition(11) SymbolStateCommand(12) RiskLimitUpdate(13) DayRollover(14)`
 
 Events: `ExecutionReport(101) Trade(102) BookDelta(103) SymbolStateChanged(104) AuctionUpdate(105)
 ReferencePriceApplied(106) MassCancelDone(107) RiskLimitApplied(108) SymbolDefined(109)
-CommandRejected(110) DayRolled(111) ClosingPrice(112) CommandApplied(120)`.
+CommandRejected(110) DayRolled(111) ClosingPrice(112) PositionCarried(113) CommandApplied(120)`.
 
 Every event body starts with `EventHeader` (use `io.lmb.common.Events` for allocation-free access):
 `eventSeq` starts at 1 and increases by exactly 1 per event per shard; `eventIdx` restarts at 0 for
@@ -119,7 +119,11 @@ Symbol states (`SymbolState`)
   and reasonCode from the command), `VOLATILITY_INTERRUPTION` and `VOLATILITY_AUCTION_END` (matcher; correlationId
   0, reasonCode 0), `DAY_ROLLOVER` (correlationId of the DayRollover, reasonCode 0).
 - `SymbolStateCommand.effectiveTimeNs > 0` schedules a timer through `TimerScheduler`; the transition
-  applies in `onTimer`. Pending scheduled transitions are part of the snapshot.
+  applies in `onTimer`, unless the timer fires after `latestTimeNs` (0 = no limit): then
+  `CommandRejected(EXPIRED_TRANSITION)`, nothing changes. An advancing `DayRollover` cancels every pending
+  scheduled transition with the same rejection, first in its batch. A timer can therefore never open a stale
+  day (e.g. one held by a stopped shard firing at its restart days later). Pending scheduled transitions, with
+  their limit, are part of the snapshot.
 
 Order handling in `CONTINUOUS`
 - Validation order for NewOrder: firm known and enabled, symbol known, symbol state, quantity
@@ -200,7 +204,8 @@ Other commands
   (nbb null, `sourceTsNs` = the symbol's last applied reference timestamp, `Long.MIN_VALUE` while only
   definitions have set it), so market data always knows the band.
 - `DayRollover`: expires every order, clears dedupe and intraday risk usage (open notional, traded notional;
-  net positions carry over), closes the trading day, sets every symbol to `PRE_OPEN`; `DayRolled`.
+  net positions carry over), closes the trading day, sets every symbol to `PRE_OPEN`; `DayRolled`; the day-start
+  header (below).
 
 Day cycle and official close
 - `ClosingPrice(price, previousClose, tradingDate, source)` is emitted when a symbol enters CLOSED (after the
@@ -215,7 +220,21 @@ Day cycle and official close
   that is ignored, and a later `SymbolDefinition` does not override it.
 - DayRollover event order: expiries, deltas, then per non-removed symbol in definition order
   [`ClosingPrice`] [`SymbolStateChanged` ->PRE_OPEN, cause `DAY_ROLLOVER`, if not already PRE_OPEN]
-  [`ReferencePriceApplied` if the close is a price], then `DayRolled`.
+  [`ReferencePriceApplied` if the close is a price], then `DayRolled`, then the day-start header, then `CommandApplied`.
+- Day-start header (same log entry, right after `DayRolled`): one `SymbolDefined` per non-removed symbol in definition
+  order (its full current definition: state `PRE_OPEN`, current reference price, band and collar parameters,
+  correlationId of the DayRollover, and the close the roll just emitted: `lastClosePrice`, `lastCloseTradingDate`,
+  `lastCloseSource`; every `SymbolDefined` carries the symbol's last `ClosingPrice`, null when none), then one `PositionCarried(tradingDate, firmId, symbolId, netPosition)` per
+  firm-symbol with netPosition != 0 in firm-symbol creation order (symbols currently REMOVED included: the position
+  counts again if the symbol is re-created). A rejected (non-advancing) DayRollover emits no header. Consumers treat the
+  header's `SymbolDefined` as an upsert of a known definition, not a new listing.
+- Day start D of a shard: the eventSeq of its latest `DayRolled` (0 if it never rolled). Events after D begin with the
+  header and then the day; books are empty at D (every order expired). A consumer starting at D needs nothing older
+  for definitions, states, references and positions (not for risk limits, nor cash, average cost or PnL, which derive
+  from trades).
+- No per-entry size limit: every event is a separate `EventSink` call (each its own SBE message on the event stream),
+  so a header of hundreds of symbols and thousands of positions is one ordinary large batch; the bound is
+  `eventIdx` / `CommandApplied.eventCount` (uint32).
 - Malformed or unknown template: `CommandRejected(MALFORMED)`.
 
 Engineering requirements
@@ -239,10 +258,12 @@ Engineering requirements
 - **Every member materialises the event stream**, not only the leader: the service publishes the
   machine's events to a local publication that the member's Archive records. Because the machine is
   deterministic, all members hold the same stream. On restart, events already recorded
-  (`eventSeq <= last recorded`) are not appended again while the log replays.
-- Consumers never see Aeron positions. They ask a member for "events after eventSeq N" over a small
-  request channel (member base port + `EVENT_CONTROL_OFFSET`) and the member starts an Archive replay
-  that follows the live recording. The client (`EventStreamClient`) drops duplicates by `eventSeq`,
+  (`eventSeq <= last recorded`) are not appended again while the log replays. The recording rolls to a
+  new segment at every day start (first eventSeq = the `DayRolled` seq + 1), so a closed segment is one
+  trading day and retention can keep the last N days.
+- Consumers never see Aeron positions. They ask a member for "events after eventSeq N" (or LATEST,
+  DAY_START, EARLIEST, resolved by the member) over a small request channel (member base port +
+  `EVENT_CONTROL_OFFSET`) and the member starts an Archive replay that follows the live recording. The client (`EventStreamClient`) drops duplicates by `eventSeq`,
   detects stalls and gaps, and fails over to another member, preferring the leader.
 - `CommandClient` wraps an `AeronCluster` ingress session with leader redirect and reconnect.
 - Snapshots contain the machine's chunks plus what the service needs (for example last event seq).
@@ -336,7 +357,9 @@ All services are plain `main` classes on the shared classpath. Common convention
 - Admin REST (Javalin): symbols (POST/PUT/DELETE), halt/resume/auction per symbol or market-wide,
   kill switch, limits, day roll, calendar overrides, status. Writes are audited.
 - Scheduler: trading calendar (pre-open, opening auction, continuous, closing auction, close) sent as
-  `SymbolStateCommand` with `effectiveTimeNs`, so transitions are cluster timers.
+  `SymbolStateCommand` with `effectiveTimeNs` and `latestTimeNs = effectiveTimeNs + graceMs`, so transitions are
+  cluster timers that a late firing cannot apply. A shard behind the calendar's
+  trading date (missed roll, days down) is rolled straight to the current date at any time before anything opens it.
 - Volatility auctions belong to the venue: the calendar never sends CONTINUOUS to a symbol in one;
   an AUCTION_CALL target (closing auction, operator auction) is sent as a takeover; admin
   AUCTION_STOP / RESUME_SYMBOL are rejected during one unless `force=true`; RESUME_MARKET goes out

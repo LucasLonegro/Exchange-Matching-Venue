@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Hosted profile, nightly after the day roll (lmb-hosted-fix-reset.timer): bounds the Artio FIX state, which
+# nothing else prunes (FIX archive and session logs grow with every message). Stops the gateway and the
+# post-trade service (clean stop: drop copy cursors are checkpointed), deletes their Artio archive and logs
+# (= deleteLogsOnStart once: FIX sequence numbers restart at 1 the next day), and starts them again
+# (systemctl start returns after LMB_READY). Drop copy cursors (dropcopy.ckpt) are kept.
+#   lmb-fix-reset [--dry-run]
+set -euo pipefail
+DATA="${LMB_DATA_DIR:-/var/lib/lmb}"
+DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
+
+reset() {
+  local unit="$1"; shift
+  if ! systemctl is-enabled --quiet "$unit"; then echo "$unit not enabled: skipped"; return 0; fi
+  local size; size=$(du -sch "$@" 2>/dev/null | tail -1 | cut -f1)
+  echo "$unit: resetting Artio state ($size): $*"
+  [ "$DRY" -eq 1 ] && return 0
+  systemctl stop "$unit"
+  rm -rf --one-file-system -- "$@"
+  systemctl start "$unit"
+}
+
+rc=0
+reset lmb@gateway-0.service "$DATA/gateway-0/fix/archive" "$DATA/gateway-0/fix/logs" || rc=1
+reset lmb@posttrade-0.service "$DATA/posttrade/0/dropcopy/archive" "$DATA/posttrade/0/dropcopy/logs" || rc=1
+exit "$rc"

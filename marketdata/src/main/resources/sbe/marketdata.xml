@@ -31,7 +31,7 @@
         </composite>
 
         <composite name="PacketHeader" description="First 24 bytes of every UDP datagram">
-            <type name="sessionId" primitiveType="uint32" description="Sequence space identity; identical on A and B. A change means every per-symbol sequence restarted"/>
+            <type name="sessionId" primitiveType="uint32" description="Newest feed session among the publisher's shards (diagnostic). Receivers use SeqHeader.sessionId / SnapshotBegin.sessionId"/>
             <type name="feedId" primitiveType="uint8" description="0 = feed A (publisher instance 0), 1 = feed B (instance 1)"/>
             <type name="channel" primitiveType="uint8" description="1 = incremental, 2 = snapshot"/>
             <type name="messageCount" primitiveType="uint16" description="Frames in this datagram"/>
@@ -46,6 +46,7 @@
             <type name="flags" primitiveType="uint8" description="bit 0 END_OF_BATCH: last message of this symbol for one log entry; the book is consistent after it"/>
             <type name="reserved1" primitiveType="uint8"/>
             <type name="reserved2" primitiveType="uint16"/>
+            <type name="sessionId" primitiveType="uint32" description="Feed session of the symbol: the trading date (yyyymmdd) of its shard's latest DayRolled, lmb.md.sessionId before the first. seq restarts at 1 in each session; a larger value is newer"/>
         </composite>
 
         <type name="Price" primitiveType="int64" presence="optional" description="Integer cents. Null (Long.MIN_VALUE) = no price"/>
@@ -86,6 +87,7 @@
             <validValue name="TOO_OLD">1</validValue>
             <validValue name="UNKNOWN_SYMBOL">2</validValue>
             <validValue name="INVALID_RANGE">3</validValue>
+            <validValue name="WRONG_SESSION">4</validValue>
         </enum>
     </types>
 
@@ -179,6 +181,7 @@
         <field name="dynamicBandBps" id="18" type="uint32"/>
         <field name="closeSource" id="19" type="CloseSource" presence="optional" description="Null when no ClosingPrice was published yet; the other close fields are then null/0"/>
         <field name="stateCause" id="20" type="StateCause" presence="optional" description="cause of the last SymbolStatus; null if none"/>
+        <field name="sessionId" id="21" type="uint32" description="Feed session the snapshot belongs to (SeqHeader.sessionId)"/>
     </sbe:message>
 
     <sbe:message name="SnapshotLevels" id="11" description="Levels in order: all bids best first, then all asks best first">
@@ -210,6 +213,7 @@
         <field name="fromSeq" id="2" type="int64"/>
         <field name="toSeq" id="3" type="int64"/>
         <field name="symbolId" id="4" type="uint32"/>
+        <field name="sessionId" id="5" type="uint32" description="Feed session of fromSeq..toSeq; another than the symbol's current one answers WRONG_SESSION"/>
     </sbe:message>
 
     <sbe:message name="RetransmitResponse" id="31" description="Followed by messageCount sequenced message frames, fromSeq..toSeq">
@@ -221,6 +225,7 @@
         <field name="symbolId" id="6" type="uint32"/>
         <field name="messageCount" id="7" type="uint32"/>
         <field name="status" id="8" type="RetransmitStatus"/>
+        <field name="sessionId" id="9" type="uint32" description="The symbol's current feed session (0 for UNKNOWN_SYMBOL)"/>
     </sbe:message>
 
     <sbe:message name="SnapshotRequest" id="32" description="Current snapshot of one symbol over TCP. Answered with a RetransmitResponse (fromSeq = toSeq = lastSeq = the snapshot's lastSeq) followed by messageCount snapshot frames: SnapshotBegin, SnapshotLevels*, SnapshotEnd">

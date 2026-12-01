@@ -82,6 +82,26 @@ public final class MarketDataFanout implements AutoCloseable
             this.symbolId = symbolId;
         }
 
+        /** A new feed session (md_seq 1 again): forget everything, as a publisher started at the day start would. */
+        void reset()
+        {
+            book.clear();
+            ticker = "";
+            state = 1;
+            seq = 0;
+            transactTimeNs = 0;
+            stateCause = 255;
+            referencePrice = Long.MIN_VALUE;
+            bandLow = Long.MIN_VALUE;
+            bandHigh = Long.MIN_VALUE;
+            priceBandBps = -1;
+            closePrice = Long.MIN_VALUE;
+            previousClose = Long.MIN_VALUE;
+            closeTradingDate = 0;
+            closeSource = 0;
+            hasClose = false;
+        }
+
         String stateName()
         {
             final TradingState s = TradingState.get((short)state);
@@ -376,6 +396,10 @@ public final class MarketDataFanout implements AutoCloseable
         final int body = o + MdWire.HEADER_LENGTH;
         final FanoutSymbol fs = symbol(MdWire.symbolId(b, o));
         final long seq = MdWire.seq(b, o);
+        if (seq == 1 && fs.seq > 0)
+        {
+            fs.reset();
+        }
         final long prevSeq = fs.seq;
         fs.transactTimeNs = MdWire.transactTimeNs(b, o);
 

@@ -22,6 +22,9 @@ public final class ControlPlane implements AutoCloseable
 
     private final ControlPlaneConfig cfg;
     private final VenueClients venue;
+    /** Shortest compressed-calendar cycle: its 10 % between CLOSE and DAY_ROLL must outlast a command timeout. */
+    static final long MIN_CYCLE_SEC = 10;
+
     private final Clock clock;
     private Database db;
     private Metrics metrics;
@@ -44,6 +47,22 @@ public final class ControlPlane implements AutoCloseable
 
     public void start(final boolean threads) throws IOException
     {
+        if (cfg.calendarCycleSec != 0)
+        {
+            if (!cfg.allowDefaultTokens)
+            {
+                throw new IllegalStateException("lmb.controlplane.calendar.cycleSec is for tests only and needs allowDefaultTokens=true");
+            }
+            if (cfg.calendarCycleSec < MIN_CYCLE_SEC)
+            {
+                throw new IllegalStateException("lmb.controlplane.calendar.cycleSec must be 0 or at least " + MIN_CYCLE_SEC);
+            }
+            LOG.warn("**************************************************************************************");
+            LOG.warn("COMPRESSED CALENDAR: one trading day every {} s (lmb.controlplane.calendar.cycleSec). TESTING ONLY:",
+                cfg.calendarCycleSec);
+            LOG.warn("real DayRollovers, closes and statements every cycle; never run this against a real venue.");
+            LOG.warn("**************************************************************************************");
+        }
         db = Database.open(cfg.dbUrl, cfg.dbUser, cfg.dbPassword, cfg.dbPoolSize);
         final int applied = Migrator.migrate(db);
         LOG.info("database {} ready ({} migrations applied)", db.dialect(), applied);

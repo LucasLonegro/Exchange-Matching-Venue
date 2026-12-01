@@ -19,6 +19,7 @@ import io.lmb.marketdata.sbe.YesNo;
 import io.lmb.marketdata.wire.MdWire;
 import io.lmb.sbe.AuctionUpdateDecoder;
 import io.lmb.sbe.BookDeltaDecoder;
+import io.lmb.sbe.ClosePriceSource;
 import io.lmb.sbe.ClosingPriceDecoder;
 import io.lmb.sbe.CommandAppliedDecoder;
 import io.lmb.sbe.DayRolledDecoder;
@@ -52,12 +53,25 @@ import java.util.ArrayList;
  *       the shard's symbols (a no-op when the matcher already emitted the deltas).</li>
  *   <li>The last message of each symbol in a batch carries {@link MdWire#FLAG_END_OF_BATCH}.</li>
  *   <li>Events at or below the last seen eventSeq of the shard are dropped (at-least-once delivery).</li>
+ *   <li>Feed sessions: every symbol's messages carry its shard's session ({@code SeqHeader.sessionId}): the trading
+ *       date of the shard's latest {@code DayRolled}, or the configured base before the first. At a
+ *       {@code DayRolled} (after its LevelUpdates in the old session) the shard's symbols are dropped and the
+ *       day-start header re-creates them: md_seq restarts at 1, and each header {@code SymbolDefined} gives an
+ *       {@code InstrumentDefinition}, a {@code ReferencePrice} with the band computed by the matcher's rule, and a
+ *       {@code ClosingPrice} repeating the symbol's last close (from the header; previousClose null).
+ *       So the output from a day start on depends only on the events after it: a publisher started cold at
+ *       the {@code DayRolled} publishes the same bytes as one that ran through it. Sessions change per shard
+ *       (per symbol), never at a point that depends on how shards interleave.</li>
+ *   <li>A shard started without a known day start ({@link #resetShard} with {@code anchored = false}) publishes
+ *       nothing until its next {@code DayRolled}.</li>
  * </ul>
  * Single-threaded. Allocation-free in steady state (new symbols and buffer growth allocate).
  */
 public final class BookBuilder
 {
     private static final Logger LOG = LoggerFactory.getLogger(BookBuilder.class);
+    /** matcher-core {@code Codes.MAX_PRICE}: the band's upper clamp. */
+    static final long MATCHER_MAX_PRICE = 1_000_000_000L;
 
     /** Receives the builder's output, one whole batch at a time. */
     public interface Output
@@ -67,6 +81,11 @@ public final class BookBuilder
 
         /** Called after the last message of a batch that produced at least one message. */
         void onBatchEnd(int shardId, long firstReceiveNanos, long eventTimestampNs);
+
+        /** The shard's DayRolled started a new feed session (called after the batch's messages, before onBatchEnd). */
+        default void onSessionStart(int shardId, long sessionId)
+        {
+        }
     }
 
     private final Output output;
@@ -88,6 +107,7 @@ public final class BookBuilder
     private final SymbolDefinedDecoder symbolDefined = new SymbolDefinedDecoder();
     private final ReferencePriceAppliedDecoder referenceApplied = new ReferencePriceAppliedDecoder();
     private final ClosingPriceDecoder closingPrice = new ClosingPriceDecoder();
+    private final DayRolledDecoder dayRolled = new DayRolledDecoder();
 
     private final MessageHeaderEncoder header = new MessageHeaderEncoder();
     private final LevelUpdateEncoder levelUpdate = new LevelUpdateEncoder();
@@ -203,12 +223,60 @@ public final class BookBuilder
     }
 
     /** Restore: the next event expected for the shard is committedEventSeq + 1. Only before any event. */
-    void restoreShard(final int shardId, final long committedEventSeq)
+    void restoreShard(final int shardId, final long committedEventSeq, final long session)
     {
         final ShardStage stage = new ShardStage(shardId);
         stage.lastEventSeq = committedEventSeq;
         stage.committedEventSeq = committedEventSeq;
+        stage.session = session;
         shards.put(shardId, stage);
+    }
+
+    /**
+     * Forgets the shard (its symbols and staged events) and expects the event after {@code afterEventSeq} next, in
+     * {@code session}. {@code anchored = false}: the position is not known to be a day start, so nothing is applied
+     * until the next {@code DayRolled} (which starts its own session). Between batches only.
+     */
+    public void resetShard(final int shardId, final long afterEventSeq, final long session, final boolean anchored)
+    {
+        dropSymbolsOf(shardId);
+        final ShardStage stage = new ShardStage(shardId);
+        stage.lastEventSeq = afterEventSeq;
+        stage.committedEventSeq = afterEventSeq;
+        stage.session = session;
+        stage.anchored = anchored;
+        shards.put(shardId, stage);
+    }
+
+    /** True if the shard was seen or restored. */
+    public boolean knows(final int shardId)
+    {
+        return shards.containsKey(shardId);
+    }
+
+    /** Feed session of the shard's symbols (0 if the shard is unknown). */
+    public long session(final int shardId)
+    {
+        final ShardStage s = shards.get(shardId);
+        return s == null ? 0 : s.session;
+    }
+
+    /** False while the shard waits for a DayRolled (see {@link #resetShard}). */
+    public boolean anchored(final int shardId)
+    {
+        final ShardStage s = shards.get(shardId);
+        return s == null || s.anchored;
+    }
+
+    /** Newest session over all shards (the packet header's diagnostic sessionId); {@code base} if none is larger. */
+    public long newestSession(final long base)
+    {
+        long max = base;
+        for (final ShardStage s : shards.values())
+        {
+            max = Math.max(max, s.session);
+        }
+        return max;
     }
 
     /** Restore: creates (or returns) the symbol so its fields can be filled. Only before any event. */
@@ -245,19 +313,39 @@ public final class BookBuilder
         final ExpandableArrayBuffer data = stage.data;
         for (int i = 0; i < stage.offsets.size(); i++)
         {
-            apply(stage.shardId, data, stage.offsets.getInt(i), timestampNs);
+            final int at = stage.offsets.getInt(i);
+            if (!stage.anchored)
+            {
+                if (Events.templateId(data, at) != DayRolledDecoder.TEMPLATE_ID)
+                {
+                    continue; // no known day start yet: wait for the next roll
+                }
+                stage.anchored = true;
+                LOG.info("shard {}: day start found at eventSeq {}, publishing from it", stage.shardId,
+                    Events.eventSeq(data, at));
+            }
+            apply(stage.shardId, data, at, timestampNs);
         }
+        stage.headerOpen = false;
 
         for (int i = 0; i < touched.size(); i++)
         {
             final SymbolBook s = touched.get(i);
-            MdWire.setFlags(batch, s.lastMessageOffset, MdWire.FLAG_END_OF_BATCH);
-            s.lastMessageOffset = -1;
+            if (s.lastMessageOffset >= 0)
+            {
+                MdWire.setFlags(batch, s.lastMessageOffset, MdWire.FLAG_END_OF_BATCH);
+                s.lastMessageOffset = -1;
+            }
         }
         final int count = messageOffsets.size();
         for (int i = 0; i < count; i++)
         {
             output.onMessage(stage.shardId, messageSymbols.get(i), batch, messageOffsets.getInt(i), messageLengths.getInt(i));
+        }
+        if (stage.sessionStarted)
+        {
+            stage.sessionStarted = false;
+            output.onSessionStart(stage.shardId, stage.session);
         }
         if (count > 0)
         {
@@ -363,6 +451,23 @@ public final class BookBuilder
                     .priceBandBps(s.priceBandBps).dynamicBandBps(s.dynamicBandBps)
                     .volatilityAuctionNs(s.volatilityAuctionNs);
                 end(s, at, MdWire.HEADER_LENGTH + InstrumentDefinitionEncoder.BLOCK_LENGTH);
+                final ShardStage stage = shards.get(shardId);
+                if (stage.headerOpen && s.referencePrice != Long.MIN_VALUE && s.tickSize > 0)
+                {
+                    // Day-start header: the ReferencePriceApplied that set today's band is in the previous session.
+                    computeBand(s);
+                    referenceMessage(s, timestampNs);
+                }
+                if (stage.headerOpen && symbolDefined.lastCloseSourceRaw() != ClosePriceSource.NULL_VAL.value())
+                {
+                    // ... and so is the close: carried by the header (the close before it is not, so previousClose
+                    // is null here; a publisher started at the day start could not know it).
+                    s.closePrice = symbolDefined.lastClosePrice();
+                    s.previousClose = Long.MIN_VALUE;
+                    s.closeTradingDate = (int)symbolDefined.lastCloseTradingDate();
+                    s.closeSource = symbolDefined.lastCloseSourceRaw();
+                    closeMessage(s, timestampNs);
+                }
             }
             case ReferencePriceAppliedDecoder.TEMPLATE_ID ->
             {
@@ -371,11 +476,7 @@ public final class BookBuilder
                 s.referencePrice = referenceApplied.referencePrice();
                 s.bandLow = referenceApplied.bandLow();
                 s.bandHigh = referenceApplied.bandHigh();
-                final int at = begin(ReferencePriceEncoder.BLOCK_LENGTH, ReferencePriceEncoder.TEMPLATE_ID);
-                referencePrice.wrap(batch, at + MdWire.HEADER_LENGTH);
-                seqHeader(referencePrice.seqHeader(), s, timestampNs);
-                referencePrice.referencePrice(s.referencePrice).bandLow(s.bandLow).bandHigh(s.bandHigh);
-                end(s, at, MdWire.HEADER_LENGTH + ReferencePriceEncoder.BLOCK_LENGTH);
+                referenceMessage(s, timestampNs);
             }
             case ClosingPriceDecoder.TEMPLATE_ID ->
             {
@@ -385,17 +486,90 @@ public final class BookBuilder
                 s.previousClose = closingPrice.previousClose();
                 s.closeTradingDate = closingPrice.tradingDate();
                 s.closeSource = closingPrice.sourceRaw();
-                final int at = begin(ClosingPriceEncoder.BLOCK_LENGTH, ClosingPriceEncoder.TEMPLATE_ID);
-                closingPriceOut.wrap(batch, at + MdWire.HEADER_LENGTH);
-                seqHeader(closingPriceOut.seqHeader(), s, timestampNs);
-                closingPriceOut.price(s.closePrice).previousClose(s.previousClose).tradingDate(s.closeTradingDate)
-                    .source(MdWire.closeSource(s.closeSource));
-                end(s, at, MdWire.HEADER_LENGTH + ClosingPriceEncoder.BLOCK_LENGTH);
+                closeMessage(s, timestampNs);
             }
-            case DayRolledDecoder.TEMPLATE_ID -> clearShardBooks(shardId, timestampNs);
+            case DayRolledDecoder.TEMPLATE_ID ->
+            {
+                clearShardBooks(shardId, timestampNs);
+                dayRolled.wrap(b, body, blockLength, version);
+                startSession(shardId, dayRolled.tradingDate());
+            }
             default ->
             {
             }
+        }
+    }
+
+    private void closeMessage(final SymbolBook s, final long timestampNs)
+    {
+        final int at = begin(ClosingPriceEncoder.BLOCK_LENGTH, ClosingPriceEncoder.TEMPLATE_ID);
+        closingPriceOut.wrap(batch, at + MdWire.HEADER_LENGTH);
+        seqHeader(closingPriceOut.seqHeader(), s, timestampNs);
+        closingPriceOut.price(s.closePrice).previousClose(s.previousClose).tradingDate(s.closeTradingDate)
+            .source(MdWire.closeSource(s.closeSource));
+        end(s, at, MdWire.HEADER_LENGTH + ClosingPriceEncoder.BLOCK_LENGTH);
+    }
+
+    private void referenceMessage(final SymbolBook s, final long timestampNs)
+    {
+        final int at = begin(ReferencePriceEncoder.BLOCK_LENGTH, ReferencePriceEncoder.TEMPLATE_ID);
+        referencePrice.wrap(batch, at + MdWire.HEADER_LENGTH);
+        seqHeader(referencePrice.seqHeader(), s, timestampNs);
+        referencePrice.referencePrice(s.referencePrice).bandLow(s.bandLow).bandHigh(s.bandHigh);
+        end(s, at, MdWire.HEADER_LENGTH + ReferencePriceEncoder.BLOCK_LENGTH);
+    }
+
+    /** The matcher's limit price band ({@code Symbol.computeBand}, matcher-core): ref +/- bps, inward to the tick. */
+    static void computeBand(final SymbolBook s)
+    {
+        final long ref = s.referencePrice;
+        final long tick = s.tickSize;
+        final long bps = s.priceBandBps;
+        final long denom = 10_000L * tick;
+        long low = bps >= 10_000L ? tick : Math.ceilDiv(ref * (10_000L - bps), denom) * tick;
+        if (low < tick)
+        {
+            low = tick;
+        }
+        long high = Math.floorDiv(ref * (10_000L + bps), denom) * tick;
+        if (high > MATCHER_MAX_PRICE)
+        {
+            high = (MATCHER_MAX_PRICE / tick) * tick;
+        }
+        s.bandLow = low;
+        s.bandHigh = high;
+    }
+
+    /**
+     * New feed session for the shard at its DayRolled: its symbols are dropped (their last message in this batch keeps
+     * END_OF_BATCH, in the old session) and re-created by the header with md_seq from 1.
+     */
+    private void startSession(final int shardId, final long tradingDate)
+    {
+        final ShardStage stage = shards.get(shardId);
+        dropSymbolsOf(shardId);
+        stage.session = tradingDate;
+        stage.headerOpen = true;
+        stage.sessionStarted = true;
+    }
+
+    private void dropSymbolsOf(final int shardId)
+    {
+        for (int i = sortedSymbolIds.size() - 1; i >= 0; i--)
+        {
+            final int id = sortedSymbolIds.getInt(i);
+            final SymbolBook s = symbols.get(id);
+            if (s.shardId != shardId)
+            {
+                continue;
+            }
+            if (s.lastMessageOffset >= 0)
+            {
+                MdWire.setFlags(batch, s.lastMessageOffset, MdWire.FLAG_END_OF_BATCH);
+                s.lastMessageOffset = -1;
+            }
+            symbols.remove(id);
+            sortedSymbolIds.removeAt(i);
         }
     }
 
@@ -442,7 +616,8 @@ public final class BookBuilder
     {
         s.seq++;
         s.lastTransactTimeNs = timestampNs;
-        h.seq(s.seq).transactTimeNs(timestampNs).symbolId(s.symbolId).flags((short)0).reserved1((short)0).reserved2(0);
+        h.seq(s.seq).transactTimeNs(timestampNs).symbolId(s.symbolId).flags((short)0).reserved1((short)0).reserved2(0)
+            .sessionId(s.sessionId);
     }
 
     private void end(final SymbolBook s, final int at, final int length)
@@ -464,6 +639,8 @@ public final class BookBuilder
         if (s == null)
         {
             s = new SymbolBook(symbolId);
+            final ShardStage stage = shards.get(shardId);
+            s.sessionId = stage == null ? 0 : stage.session;
             symbols.put(symbolId, s);
             int i = 0;
             while (i < sortedSymbolIds.size() && sortedSymbolIds.getInt(i) < symbolId)
@@ -486,6 +663,13 @@ public final class BookBuilder
         long committedEventSeq;
         boolean batchOpen;
         long firstReceiveNanos;
+        /** Feed session of the shard's symbols. */
+        long session;
+        /** False: position not known to be a day start; skip everything until a DayRolled. */
+        boolean anchored = true;
+        /** Inside the batch of a DayRolled, after it: header SymbolDefined events get their band. */
+        boolean headerOpen;
+        boolean sessionStarted;
 
         ShardStage(final int shardId)
         {

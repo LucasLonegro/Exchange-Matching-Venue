@@ -45,14 +45,16 @@ class PropertyTest
     void invariantsHoldAfterEveryStepOfRandomisedRuns(final long seed)
     {
         final Harness h = run(seed, 4_000);
-        new StreamChecker().check(h.events);
+        final StreamChecker checker = new StreamChecker();
+        checker.check(h.events);
+        assertTrue(checker.headers > 0, "seed " + seed + " never rolled");
         assertEquals(0, h.m.internalErrors());
         // the run actually exercised the interesting paths
         final String all = String.join("\n", Harness.texts(h.events));
         for (final String expected : new String[] {"TRADE", "auct=TRUE", "ER FILL", "ER PARTIAL_FILL", "ER CANCELED",
             "ER REPLACED", "ER EXPIRED", "rej=CREDIT_LIMIT", "rej=DUPLICATE_CLORDID", "rej=TOO_LATE_TO_CANCEL",
-            "rej=UNKNOWN_ORDER", "rej=PRICE_BAND", "cxl=MARKET_COLLAR", "cxl=IOC_REMAINDER", "MASSDONE", "DAYROLLED",
-            "AUCT", "r=MALFORMED", "r=INVALID_STATE_TRANSITION", "REF ", "CLOSE ", "src=LAST_TRADE", "cxl=SELF_TRADE"})
+            "rej=UNKNOWN_ORDER", "rej=PRICE_BAND", "cxl=MARKET_COLLAR", "cxl=IOC_REMAINDER", "MASSDONE", "DAYROLLED", "POSCARRIED",
+            "AUCT", "r=MALFORMED", "r=INVALID_STATE_TRANSITION", "r=EXPIRED_TRANSITION", "REF ", "CLOSE ", "src=LAST_TRADE", "cxl=SELF_TRADE"})
         {
             assertTrue(all.contains(expected), "seed " + seed + " never produced " + expected);
         }

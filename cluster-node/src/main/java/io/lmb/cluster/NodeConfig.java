@@ -47,6 +47,25 @@ public final class NodeConfig
     public int maxClusterSessions = 128;
     /** Leader takes a snapshot this often; 0 disables. */
     public long snapshotIntervalNs = 0;
+    /** Leader snapshots after each DayRollover that advanced the trading date ({@link DayRollSnapshotTrigger}). */
+    public boolean snapshotOnDayRoll = true;
+    /** Day-roll snapshot not recorded this long after the request: counted as a failure and requested again. */
+    public long daySnapshotTimeoutNs = TimeUnit.SECONDS.toNanos(30);
+    /** Raft log retention in day rolls ({@link LogPurger}); 0 = never purge. */
+    public int logRetainDays = 0;
+    /** How often the purger re-checks (it also runs right after each day snapshot). */
+    public long logPurgeIntervalNs = TimeUnit.SECONDS.toNanos(60);
+    /** At start, re-seed from a peer's latest snapshot if this member's log ends before the peers' logs start
+     * ({@link LogSeeder}). */
+    public boolean logSeedFromPeers = true;
+    /** How long the start-up probe waits for at least one peer archive to answer. */
+    public long logSeedProbeTimeoutNs = TimeUnit.SECONDS.toNanos(10);
+    /** A running follower whose commit position stands still checks this often whether its log ends before the
+     * peers' logs start (it can then never catch up); two checks in a row raise it. 0 disables. */
+    public long logBehindCheckNs = TimeUnit.SECONDS.toNanos(30);
+    /** Called (watchdog thread) when a running member is behind the peers' purged logs; null = log and meter
+     * only. {@link ClusterNodeMain} exits so that the supervisor restarts it and the start-up re-seed runs. */
+    public Runnable onLogBehindPeers;
     /** Ingress shared secret; null disables authentication. */
     public String clusterSecret;
 
@@ -88,6 +107,13 @@ public final class NodeConfig
         c.sessionTimeoutNs = ms(t.getLong("lmb.cluster.sessionTimeoutMs", 10000));
         c.maxClusterSessions = t.getInt("lmb.cluster.maxSessions", 128);
         c.snapshotIntervalNs = TimeUnit.SECONDS.toNanos(t.getLong("lmb.cluster.snapshotIntervalSec", 0));
+        c.snapshotOnDayRoll = Boolean.parseBoolean(t.get("lmb.cluster.snapshotOnDayRoll", "true").trim());
+        c.daySnapshotTimeoutNs = ms(t.getLong("lmb.cluster.daySnapshotTimeoutMs", 30000));
+        c.logRetainDays = t.getInt("lmb.cluster.log.retainDays", 0);
+        c.logPurgeIntervalNs = TimeUnit.SECONDS.toNanos(t.getLong("lmb.cluster.log.purgeIntervalSec", 60));
+        c.logSeedFromPeers = Boolean.parseBoolean(t.get("lmb.cluster.log.seedFromPeers", "true").trim());
+        c.logSeedProbeTimeoutNs = ms(t.getLong("lmb.cluster.log.seedProbeTimeoutMs", 10000));
+        c.logBehindCheckNs = TimeUnit.SECONDS.toNanos(t.getLong("lmb.cluster.log.behindCheckSec", 30));
         c.clusterSecret = t.get("lmb.cluster.secret", null);
         c.eventIndexInterval = t.getInt("lmb.events.indexInterval", 64);
         c.eventHeartbeatIntervalNs = ms(t.getLong("lmb.events.serverHeartbeatMs", 250));
@@ -96,6 +122,7 @@ public final class NodeConfig
         c.eventRetention = new EventRetention(
             t.getInt("lmb.events.retention.maxSegments", 0),
             TimeUnit.SECONDS.toMillis(t.getLong("lmb.events.retention.maxAgeSec", 0)),
+            t.getInt("lmb.events.retention.days", 0),
             TimeUnit.SECONDS.toNanos(t.getLong("lmb.events.retention.intervalSec", 60)));
         c.metricsEnabled = t.getBool("lmb.cluster.metrics.enabled", true);
         return c;

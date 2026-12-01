@@ -81,7 +81,7 @@ All keys come from the topology file (or `-D`).
   listens on 9660-9667, consolidator 1 on 9680-9687. Sockets do not set SO_REUSEADDR, so a second
   process binding the same port fails instead of silently sharing it.
 - Metrics: consolidator `9600 + i`, simulator `9650` (HTTP `/metrics`, all interfaces).
-- Tests use 35000-35999 (UdpVenueFeedHandlerTest 35000-35023, MainsTest 35200-35259).
+- Tests use 25000-25999, below the kernel ephemeral range (UdpVenueFeedHandlerTest 25020-25023, MainsTest 25200-25259).
 
 ## Wire format (simulated venues)
 

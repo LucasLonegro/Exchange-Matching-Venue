@@ -22,8 +22,10 @@ import java.util.zip.CRC32;
  * streams, a builder restored from a checkpoint and fed the events after those eventSeqs produces exactly
  * the messages (same md_seq, same bytes) that the original produced or would have produced.
  *
- * <p>File {@code state.bin} in the instance's data directory: magic, version, sessionId, shards, symbols,
- * CRC32 of everything before it. Written to a temporary file and atomically renamed.
+ * <p>File {@code state.bin} in the instance's data directory: magic, version, base sessionId
+ * ({@code lmb.md.sessionId}), shards (id, committed eventSeq, feed session), symbols, CRC32 of everything before
+ * it. Written to a temporary file and atomically renamed. Whether a restored shard is still usable (same trading
+ * day, still retained, not ahead of the stream) is the engine's decision.
  */
 public final class StateCheckpoint
 {
@@ -37,6 +39,16 @@ public final class StateCheckpoint
     }
 
     /** Serialises the builder's committed state. Must run on the builder's thread. Allocates. */
+    /** Outcome of {@link #restore}. */
+    public enum Result
+    {
+        /** No checkpoint file. */
+        NONE,
+        RESTORED,
+        /** Unreadable, another format or another base sessionId: ignored (logged), the builder is untouched. */
+        DISCARDED
+    }
+
     public static byte[] serialize(final BookBuilder builder, final long sessionId)
     {
         try
@@ -52,6 +64,7 @@ public final class StateCheckpoint
             {
                 out.writeInt(shard);
                 out.writeLong(builder.committedEventSeq(shard));
+                out.writeLong(builder.session(shard));
             }
             out.writeInt(builder.sortedSymbolIds().size());
             for (int i = 0; i < builder.sortedSymbolIds().size(); i++)
@@ -116,16 +129,30 @@ public final class StateCheckpoint
     }
 
     /**
-     * Restores the builder (which must be fresh) from the checkpoint in dir. Returns false, leaving the
-     * builder untouched, if there is no checkpoint; throws if it is corrupt or from another sessionId.
+     * Restores the builder (which must be fresh) from the checkpoint in dir. A missing checkpoint gives NONE; a
+     * corrupt one, one of another format or of another base sessionId is logged and ignored (DISCARDED), leaving
+     * the builder untouched: the publisher then starts fresh at the day start instead of refusing to start.
      */
-    public static boolean restore(final Path dir, final BookBuilder builder, final long sessionId) throws IOException
+    public static Result restore(final Path dir, final BookBuilder builder, final long sessionId) throws IOException
     {
         final Path file = dir.resolve(FILE_NAME);
         if (!Files.exists(file))
         {
-            return false;
+            return Result.NONE;
         }
+        try
+        {
+            return restoreFrom(file, builder, sessionId);
+        }
+        catch (final IOException e)
+        {
+            LOG.warn("ignoring checkpoint {}: {}; starting fresh at the day start", file, e.getMessage());
+            return Result.DISCARDED;
+        }
+    }
+
+    private static Result restoreFrom(final Path file, final BookBuilder builder, final long sessionId) throws IOException
+    {
         final byte[] data = Files.readAllBytes(file);
         if (data.length < 8)
         {
@@ -152,7 +179,7 @@ public final class StateCheckpoint
         final int shards = d.readInt();
         for (int i = 0; i < shards; i++)
         {
-            builder.restoreShard(d.readInt(), d.readLong());
+            builder.restoreShard(d.readInt(), d.readLong(), d.readLong());
         }
         final int symbols = d.readInt();
         for (int i = 0; i < symbols; i++)
@@ -186,6 +213,6 @@ public final class StateCheckpoint
             }
         }
         LOG.info("restored market data state from {}: {} shards, {} symbols", file, shards, symbols);
-        return true;
+        return Result.RESTORED;
     }
 }

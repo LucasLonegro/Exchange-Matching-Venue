@@ -1,0 +1,12 @@
+# Hosted profile: fails (systemctl --failed, error in the journal) while next year's holidays are not loaded.
+[Unit]
+Description=LMB hosted: next year's trading calendar loaded?
+After=lmb.target
+
+[Service]
+Type=oneshot
+User=lmb
+Group=lmb
+Environment=LMB_CONTROLPLANE_URL=http://127.0.0.1:9700 LMB_CONTROLPLANE_TOKEN_FILE=/etc/lmb/calendar.token
+ExecStart=/opt/lmb/current/deploy/hosted/bin/lmb-calendar-check
+SyslogIdentifier=lmb-calendar-check

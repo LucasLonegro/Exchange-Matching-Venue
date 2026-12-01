@@ -11,11 +11,14 @@ import io.lmb.cluster.client.SharedSecret;
 import io.lmb.common.Topology;
 import org.agrona.CloseHelper;
 import org.agrona.ErrorHandler;
+import org.agrona.IoUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Aeron {@link ClusterBackup} for one shard, with its own embedded driver and Archive. It periodically
@@ -23,18 +26,77 @@ import java.util.concurrent.TimeUnit;
  * producing a cluster directory + archive from which a replacement cluster can be started in another
  * region. It is asynchronous (RPO of seconds on region loss) and does not run the state machine or
  * materialise the event stream.
+ *
+ * <p>If the backup was down while the members purged their logs ({@code lmb.cluster.log.retainDays}), its live
+ * log replay starts before the source's log start and the Archive answers INVALID_POSITION on every retry. The
+ * node then restarts the backup on fresh directories (the old ones are kept once as {@code cluster.replaced}
+ * and {@code archive.replaced}): it retrieves the latest snapshots and records the log from there.
  */
 public final class ClusterBackupNode implements AutoCloseable
 {
     private static final Logger LOG = LoggerFactory.getLogger(ClusterBackupNode.class);
 
-    private final ClusterBackupMediaDriver backup;
+    private final Supplier<ClusterBackupMediaDriver> launcher;
+    private final File dir;
     private final int shardId;
+    private final Thread supervisor;
+    private volatile ClusterBackupMediaDriver backup;
+    private volatile boolean behindSource;
+    private volatile boolean closed;
+    private volatile long resets;
 
-    private ClusterBackupNode(final ClusterBackupMediaDriver backup, final int shardId)
+    private ClusterBackupNode(final File dir, final int shardId, final Function<ClusterBackupNode, Supplier<ClusterBackupMediaDriver>> launcher)
     {
-        this.backup = backup;
+        this.dir = dir;
         this.shardId = shardId;
+        this.launcher = launcher.apply(this);
+        this.backup = this.launcher.get();
+        this.supervisor = new Thread(this::supervise, "lmb-backup-supervisor-" + shardId);
+        this.supervisor.setDaemon(true);
+        this.supervisor.start();
+    }
+
+    /** Restarts the backup on fresh directories once it reported that it is behind the source's log start. */
+    private void supervise()
+    {
+        while (!closed)
+        {
+            try
+            {
+                Thread.sleep(200);
+            }
+            catch (final InterruptedException e)
+            {
+                return;
+            }
+            if (!behindSource)
+            {
+                continue;
+            }
+            synchronized (this)
+            {
+                if (closed)
+                {
+                    return;
+                }
+                LOG.warn("backup shard {}: its log ends before the cluster's (purged) log starts; restarting it " +
+                    "from the latest snapshot on fresh directories", shardId);
+                CloseHelper.quietClose(backup);
+                for (final String name : new String[] { "cluster", "archive" })
+                {
+                    final File from = new File(dir, name);
+                    final File to = new File(dir, name + ".replaced");
+                    IoUtil.delete(to, true);
+                    if (from.exists() && !from.renameTo(to))
+                    {
+                        IoUtil.delete(from, true);
+                    }
+                }
+                behindSource = false;
+                resets++;
+                backup = launcher.get();
+            }
+        }
     }
 
     /** Backup ports: base = {@code lmb.backup.basePort} (default 20000 + 1000*shard + 900). */
@@ -62,7 +124,7 @@ public final class ClusterBackupNode implements AutoCloseable
         final Topology t = config.topology;
         final int shard = config.shardId;
         final File dir = new File(new File(config.dataDir, "cluster-backup"), "shard-" + shard);
-        final ErrorHandler errorHandler = e -> LOG.error("backup shard {}: Aeron error", shard, e);
+        final ErrorHandler errorHandler = ClusterNode.aeronErrorHandler(LOG, "backup shard " + shard);
         // never the member's own driver directory: the embedded driver deletes its directory on start
         final String aeronDir = t.get("lmb.backup.aeron.dir",
             new File(new File(config.resolvedAeronDir()).getAbsoluteFile().getParentFile(), "lmb-backup-" + shard).getPath());
@@ -111,19 +173,29 @@ public final class ClusterBackupNode implements AutoCloseable
                 .controlResponseChannel(localControl))
             .credentialsSupplier(SharedSecret.credentials(config.clusterSecret))
             .sourceType(ClusterBackup.SourceType.valueOf(t.get("lmb.backup.sourceType", "FOLLOWER").trim().toUpperCase()))
-            .eventsListener(new LoggingListener(shard))
             .clusterBackupCoolDownIntervalNs(TimeUnit.MILLISECONDS.toNanos(t.getLong("lmb.backup.coolDownMs", 5000)))
             .clusterBackupIntervalNs(TimeUnit.SECONDS.toNanos(t.getLong("lmb.backup.queryIntervalSec", 3600)))
             .clusterBackupProgressTimeoutNs(TimeUnit.MILLISECONDS.toNanos(t.getLong("lmb.backup.progressTimeoutMs", 10000)))
             .errorHandler(errorHandler);
         customizer.accept(backupCtx);
-        final ClusterBackupMediaDriver backup = ClusterBackupMediaDriver.launch(driverCtx, archiveCtx, backupCtx);
-        LOG.info("cluster backup for shard {} started: consensus={} dir={}", shard, consensus, dir);
-        return new ClusterBackupNode(backup, shard);
+        // contexts are concluded by launch: every (re)launch works on fresh clones
+        return new ClusterBackupNode(dir, shard, node -> () ->
+        {
+            final ClusterBackupMediaDriver b = ClusterBackupMediaDriver.launch(
+                driverCtx.clone(), archiveCtx.clone(), backupCtx.clone().eventsListener(new LoggingListener(shard, node)));
+            LOG.info("cluster backup for shard {} started: consensus={} dir={}", shard, consensus, dir);
+            return b;
+        });
+    }
+
+    /** Times the backup was restarted on fresh directories because it was behind the source's log start. */
+    public long resets()
+    {
+        return resets;
     }
 
     /** Logs the backup's progress; failures at WARN (the agent resets and retries after them). */
-    private record LoggingListener(int shard) implements io.aeron.cluster.ClusterBackupEventsListener
+    private record LoggingListener(int shard, ClusterBackupNode node) implements io.aeron.cluster.ClusterBackupEventsListener
     {
         @Override
         public void onBackupQuery()
@@ -135,6 +207,10 @@ public final class ClusterBackupNode implements AutoCloseable
         public void onPossibleFailure(final Exception ex)
         {
             LOG.warn("backup shard {}: possible failure, resetting: {}", shard, ex.toString());
+            if (String.valueOf(ex.getMessage()).contains("errorCode=INVALID_POSITION"))
+            {
+                node.behindSource = true;
+            }
         }
 
         @Override
@@ -190,6 +266,11 @@ public final class ClusterBackupNode implements AutoCloseable
     @Override
     public void close()
     {
-        CloseHelper.quietClose(backup);
+        synchronized (this)
+        {
+            closed = true;
+            CloseHelper.quietClose(backup);
+        }
+        supervisor.interrupt();
     }
 }

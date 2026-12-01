@@ -361,8 +361,19 @@ public final class AdminExecutor implements Engine.Duty
             case "DAY_ROLL" ->
             {
                 final int date = (int)lng(p, "tradingDate", -1);
+                final List<Integer> rolled = shards(engine, p);
+                for (final int s : rolled)
+                {
+                    // a calendar timer still pending in the shard would fire on the new day
+                    final long next = engine.tracker().nextActiveTimer(s, engine.clock().epochNs());
+                    if (next != Long.MAX_VALUE)
+                    {
+                        throw new Rejected("shard " + s + " has a scheduled transition pending at " +
+                            java.time.Instant.ofEpochSecond(0, next) + "; roll after it");
+                    }
+                }
                 final List<TrackedCommand> out = new ArrayList<>();
-                for (final int s : shards(engine, p))
+                for (final int s : rolled)
                 {
                     out.add(dayRoll(engine, s, date, "ADMIN", auditId));
                 }

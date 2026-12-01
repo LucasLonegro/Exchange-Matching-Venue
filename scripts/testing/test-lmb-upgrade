@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Rehearsal of scripts/lmb-upgrade without JVMs or systemd (stub-upgrade-env): 2 shards x 3 members and one
+# gateway on this host. Cases: dry run, happy path, verification failure (nothing changed), member fails to
+# start (rollback, followers first and leader last), deadline passed (refused), deadline reached mid-run
+# (rollback), crash and re-run (continues), remote command quoting, --rollback without a recorded run.
+# Prints one line per check; exit 0 when all pass. SHOW=1 also prints each run's output.
+#   scripts/testing/test-lmb-upgrade
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UP="$here/../lmb-upgrade"; STUB="$here/stub-upgrade-env"
+PASS=0; FAIL=0
+check() { if eval "$2"; then PASS=$((PASS + 1)); echo "  ok   $1"; else FAIL=$((FAIL + 1)); echo "  FAIL $1"; FAILED=1; fi; }
+day() { TZ=Europe/Paris date -d "$1" +%Y%m%d; }
+
+setup() {  # setup <trading-date>
+  T="$(mktemp -d /tmp/lmb-upgrade-test.XXXXXX)"; FAILED=0
+  mkdir -p "$T/releases/old/lib" "$T/releases/new/lib" "$T/opt" "$T/metrics"
+  ln -s "$T/releases/old" "$T/opt/current"
+  printf 'lmb.shards=2\nlmb.members=3\n' > "$T/topology.properties"
+  for s in 0 1; do for m in 0 1 2; do
+    mkdir -p "$T/data/cluster-node/shard-$s-member-$m/archive"; echo x > "$T/data/cluster-node/shard-$s-member-$m/archive/1.rec"
+    role=0; [ "$m" = "$s" ] && role=2   # shard 0 leader member 0, shard 1 leader member 1
+    printf '# TYPE lmb_cluster_role gauge\nlmb_cluster_role %s\nlmb_cluster_trading_date %s\nlmb_cluster_day_snapshot_date %s\nlmb_cluster_last_event_seq 4242\nlmb_cluster_commit_position 9.1E5\n' \
+      "$role" "$1" "$1" > "$T/metrics/$s-$m.prom"
+  done; done
+  export STUB_ROOT="$T" STUB_LINK="$T/opt/current" LMB_TOPOLOGY="$T/topology.properties" \
+    LMB_UPGRADE_LINK="$T/opt/current" LMB_UPGRADE_STATE="$T/state/upgrade.state" LMB_UPGRADE_SCRATCH="$T/scratch" \
+    LMB_UPGRADE_MEMBER_DIR="$T/data/cluster-node/shard-{shard}-member-{member}" \
+    LMB_UPGRADE_METRICS_URL="file://$T/metrics/{shard}-{member}.prom" LMB_UPGRADE_REMOTE="" \
+    LMB_UPGRADE_SYSTEMCTL="$STUB systemctl" LMB_UPGRADE_WAIT_READY="$STUB wait-ready" LMB_UPGRADE_VERIFY="$STUB verify" \
+    LMB_UPGRADE_SERVICES="gateway-0" LMB_UPGRADE_CATCHUP_SEC=2 LMB_UPGRADE_POLL_SEC=0.1
+  unset STUB_FAIL STUB_FAIL_ON STUB_VERIFY_FAIL STUB_ABORT LMB_UPGRADE_DEADLINE
+}
+run() { RC="$( (setsid --wait bash "$UP" "$T/releases/new" "$@" > "$T/out" 2>&1; echo $?) 2>/dev/null)"; }
+restarts() { grep '^restart' "$T/calls.log" 2>/dev/null | awk '{ print $2 }' | paste -sd' '; }
+link() { local t; t="$(readlink -f "$T/opt/current")"; echo "${t##*/}"; }
+nothing_changed() { [ "$(link)" = old ] && ! grep -qs "^restart" "$T/calls.log" && [ ! -e "$T/state/upgrade.state" ]; }
+finish() { [ -n "${SHOW:-}" ] && sed "s/^/    | /" "$T/out"; [ "$FAILED" = 0 ] && rm -rf "$T" || { echo "  (kept $T; output:)"; sed 's/^/    | /' "$T/out"; }; }
+FUT="$(day '+2 days')"
+ORDER="node-0-1 node-0-2 node-0-0 node-1-0 node-1-2 node-1-1 gateway-0"
+
+echo "dry run"; setup "$FUT"; run --dry-run
+check "exit 0" '[ $RC = 0 ]'
+check "plan lists followers then leader" 'grep -o "switch [a-z0-9-]*" "$T/out" | awk "{print \$2}" | paste -sd" " | grep -qx "$ORDER"'
+check "nothing changed" nothing_changed
+finish
+
+echo "happy path"; setup "$FUT"; run
+check "exit 0" '[ $RC = 0 ]'
+check "link on the new release" '[ "$(link)" = new ]'
+check "restart order: per shard followers, leader last, then services" '[ "$(restarts)" = "$ORDER" ]'
+check "every restart on the new release" '! grep "^restart" "$T/calls.log" | grep -qv " new "'
+check "each member ready before the next" '[ "$(grep -E "^(restart|ready)" "$T/calls.log" | awk "{print \$1}" | paste -sd" ")" = "$(printf "restart ready %.0s" 1 2 3 4 5 6 7 | sed "s/ $//")" ]'
+check "verified each shard from a follower copy (not the leader), scratch removed" '[ "$(grep "^verify" "$T/calls.log" | paste -sd" ")" = "verify shard-0-member-1 --from-snapshot --shard 0 exists=1 verify shard-1-member-0 --from-snapshot --shard 1 exists=1" ] && [ -z "$(ls -A "$T/scratch")" ]'
+check "state archived as done" 'ls "$T/state" | grep -q "upgrade.state.done." && [ ! -e "$T/state/upgrade.state" ]'
+finish
+
+echo "verify failure"; setup "$FUT"; export STUB_VERIFY_FAIL=shard-1; run
+check "exit 1" '[ $RC = 1 ]'
+check "says so" 'grep -q "verification failed on shard 1, nothing changed" "$T/out"'
+check "nothing changed" nothing_changed
+finish
+
+echo "member fails to start"; setup "$FUT"; export STUB_FAIL=node-1-2 STUB_FAIL_ON="$T/releases/new"; run
+check "exit 2" '[ $RC = 2 ]'
+check "link back on the old release" '[ "$(link)" = old ]'
+check "forward until the failure" '[ "$(restarts | cut -d" " -f1-5)" = "node-0-1 node-0-2 node-0-0 node-1-0 node-1-2" ]'
+check "rollback restarts exactly what was switched" '[ "$(restarts | cut -d" " -f6-)" = "node-0-0 node-0-2 node-0-1 node-1-0 node-1-2" ]'
+check "rollback on the old release, leader last per shard" '
+  [ -z "$(grep "^restart" "$T/calls.log" | tail -n +6 | grep -v " old ")" ] &&
+  [ "$(grep "^restart" "$T/calls.log" | tail -n +6 | awk "{print \$4}" | paste -sd" ")" = "role=0 role=0 role=2 role=0 role=none" ]'
+check "says what happened" 'grep -q "rolled back to the previous release after: node-1-2: restart failed" "$T/out"'
+check "state archived as rolledback" 'ls "$T/state" | grep -q "upgrade.state.rolledback."'
+finish
+
+echo "deadline passed"; setup "$(day yesterday)"; run
+check "exit 1" '[ $RC = 1 ]'
+check "refuses: market not closed" 'grep -q "market not closed" "$T/out"'
+check "nothing changed" nothing_changed
+finish
+
+echo "deadline reached during the switch"; setup "$FUT"; export LMB_UPGRADE_DEADLINE="@$(( $(date +%s) + 1800 + 6 ))"
+export STUB_ABORT=node-0-0; run; sleep 6; unset STUB_ABORT; run
+check "exit 2" '[ $RC = 2 ]'
+check "rolled back what was switched" '[ "$(link)" = old ] && [ "$(restarts | cut -d" " -f4-)" = "node-0-1 node-0-2 node-0-0" ]'
+finish
+
+echo "crash and re-run"; setup "$FUT"; export STUB_ABORT=node-0-0; run; rc1=$RC; unset STUB_ABORT
+check "first run killed with the state file left" '[ $rc1 = 137 ] && grep -qx "phase switching" "$T/state/upgrade.state"'
+run
+check "re-run continues to the end" '[ $RC = 0 ] && [ "$(link)" = new ]'
+check "done members not restarted again" '[ "$(restarts)" = "node-0-1 node-0-2 node-0-0 node-0-0 node-1-0 node-1-2 node-1-1 gateway-0" ]'
+finish
+
+echo "remote hosts (bash -c standing in for ssh)"; setup "$FUT"; export LMB_UPGRADE_REMOTE="bash -c" LMB_UPGRADE_LOCAL_HOSTS=none; run
+check "exit 0, same order" '[ $RC = 0 ] && [ "$(link)" = new ] && [ "$(restarts)" = "$ORDER" ]'
+unset LMB_UPGRADE_LOCAL_HOSTS; finish
+
+echo "--rollback without a recorded run"; setup "$FUT"; run --rollback
+check "exit 1, nothing changed" '[ $RC = 1 ] && nothing_changed'
+finish
+
+echo "passed $PASS, failed $FAIL"
+[ "$FAIL" = 0 ]

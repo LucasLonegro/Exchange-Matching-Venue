@@ -35,6 +35,10 @@ final class TestShard implements AutoCloseable
     final CommandText text = new CommandText();
     final UnsafeBuffer buffer = new UnsafeBuffer(new byte[1024]);
     long snapshotIntervalNs;
+    /** {@code lmb.cluster.log.retainDays} of the members. */
+    int logRetainDays;
+    /** Archive segment and snapshot term length (512k is the smallest the snapshot chunks allow). */
+    int segmentLength = 1024 * 1024;
     private ClusterVenueClients clients;
     private CommandClient commands;
 
@@ -67,8 +71,10 @@ final class TestShard implements AutoCloseable
         c.driverTermLength = 64 * 1024;
         c.logTermLength = 256 * 1024;
         c.eventsTermLength = 256 * 1024;
-        c.snapshotTermLength = 1024 * 1024;
-        c.archiveSegmentLength = 1024 * 1024;
+        c.snapshotTermLength = segmentLength;
+        c.archiveSegmentLength = segmentLength;
+        c.logRetainDays = logRetainDays;
+        c.logPurgeIntervalNs = TimeUnit.MILLISECONDS.toNanos(500);
         c.leaderHeartbeatIntervalNs = TimeUnit.MILLISECONDS.toNanos(100);
         c.leaderHeartbeatTimeoutNs = TimeUnit.MILLISECONDS.toNanos(1500);
         c.electionTimeoutNs = TimeUnit.MILLISECONDS.toNanos(500);

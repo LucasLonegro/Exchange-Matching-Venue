@@ -51,7 +51,7 @@ class ShadowReplayerTest
     @Test
     void verifiesLiveShardContinuouslyAndCatchesANondeterministicReplica() throws Exception
     {
-        shard = new TestShard("shadow", 2, 38100);
+        shard = new TestShard("shadow", 2, 28100);
         shard.startAll();
         shard.awaitLeader();
         shard.send("SymbolDefinition correlationId=1 symbolId=1 ticker=ACME tickSize=1 lotSize=1 referencePrice=10000 " +
@@ -65,7 +65,7 @@ class ShadowReplayerTest
         final ReplayerConfig config = new ReplayerConfig();
         config.shardId = 0;
         config.memberDirs = List.of(shard.memberDir(0), shard.memberDir(1));
-        config.metricsPort = 38150;
+        config.metricsPort = 28150;
         replayer = new ShadowReplayer(config, ShardStateMachineFactory.load(), venue).start();
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         assertTrue(ShadowReplayerMain.awaitReadyAndAnnounce(replayer, config, new PrintStream(out, true, StandardCharsets.UTF_8)));
@@ -77,7 +77,7 @@ class ShadowReplayerTest
         final ReplayerConfig skewedConfig = new ReplayerConfig();
         skewedConfig.shardId = 0;
         skewedConfig.memberDirs = config.memberDirs;
-        skewedConfig.metricsPort = 38151;
+        skewedConfig.metricsPort = 28151;
         final ShardStateMachineFactory real = ShardStateMachineFactory.load();
         skewed = new ShadowReplayer(skewedConfig, s -> new OfflineVerifierTest.SkewedMachine(real.create(s), 20), venue).start();
 

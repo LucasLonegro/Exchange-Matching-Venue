@@ -1,0 +1,14 @@
+# Hosted profile: nightly pg_dump of the venue database (deploy/hosted/bin/lmb-pgdump).
+[Unit]
+Description=LMB hosted: nightly database backup
+After=postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+Environment=LMB_BACKUP_DIR=/var/backups/lmb LMB_BACKUP_DB=lmb LMB_BACKUP_KEEP=14
+ExecStart=/opt/lmb/current/deploy/hosted/bin/lmb-pgdump
+Nice=10
+IOSchedulingClass=idle
+SyslogIdentifier=lmb-pgdump

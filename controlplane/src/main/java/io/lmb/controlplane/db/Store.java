@@ -456,8 +456,28 @@ public final class Store
     public static void insertScheduleSent(final Connection c, final int date, final String phase, final int shardId,
         final long correlationId, final long effectiveNs, final long nowMs) throws SQLException
     {
+        // a date's session can recur (a compressed calendar restarted on old dates): the latest send wins
+        update(c, "DELETE FROM schedule_sent WHERE trading_date = ? AND phase = ? AND shard_id = ?", date, phase, shardId);
         update(c, "INSERT INTO schedule_sent (trading_date, phase, shard_id, correlation_id, effective_ns, sent_ms) " +
             "VALUES (?, ?, ?, ?, ?, ?)", date, phase, shardId, correlationId, effectiveNs, nowMs);
+    }
+
+    /** The compressed calendar's cycle 0 (table calendar_cycle). */
+    public record CalendarCycleRow(long cycleMs, long anchorMs, int firstDate, long createdMs)
+    {
+    }
+
+    public static CalendarCycleRow calendarCycle(final Connection c) throws SQLException
+    {
+        return queryOne(c, "SELECT cycle_ms, anchor_ms, first_date, created_ms FROM calendar_cycle WHERE id = 1",
+            rs -> new CalendarCycleRow(rs.getLong(1), rs.getLong(2), rs.getInt(3), rs.getLong(4)));
+    }
+
+    public static void saveCalendarCycle(final Connection c, final CalendarCycleRow r) throws SQLException
+    {
+        update(c, "DELETE FROM calendar_cycle WHERE id = 1");
+        update(c, "INSERT INTO calendar_cycle (id, cycle_ms, anchor_ms, first_date, created_ms) VALUES (1, ?, ?, ?, ?)",
+            r.cycleMs(), r.anchorMs(), r.firstDate(), r.createdMs());
     }
 
     private static Object nv(final String s)

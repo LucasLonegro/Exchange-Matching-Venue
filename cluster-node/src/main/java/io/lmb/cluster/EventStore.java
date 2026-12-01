@@ -9,6 +9,7 @@ import io.aeron.Subscription;
 import io.aeron.archive.client.AeronArchive;
 import io.aeron.archive.status.RecordingPos;
 import io.lmb.common.Events;
+import io.lmb.sbe.DayRolledDecoder;
 import io.lmb.sbe.EventHeaderDecoder;
 import io.lmb.sbe.MessageHeaderDecoder;
 import org.agrona.CloseHelper;
@@ -29,6 +30,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -43,6 +45,13 @@ import java.util.concurrent.TimeUnit;
  * (eventSeq, position) pairs. Both are validated against the Archive catalog on start, and the last
  * eventSeq of each segment is found by scanning its tail.
  *
+ * <p>Day segments: when a {@code DayRolled} event (eventSeq D) is recorded, the day index
+ * ({@code days.dat}: tradingDate, D) is rewritten and the recording rolls to a new segment whose first
+ * eventSeq is D+1, i.e. right before the day-start header that follows DayRolled in the same log entry.
+ * The boundary depends only on eventSeq, so all members (and a member replaying its log after a crash at
+ * any point) cut the stream at the same place. {@code days.dat} is validated on start and merged with the
+ * DayRolled events the tail scans see; a missing or invalid file is rebuilt by scanning every segment.
+ *
  * <p>All methods except construction run on the clustered service thread.
  */
 public final class EventStore implements AutoCloseable
@@ -52,6 +61,10 @@ public final class EventStore implements AutoCloseable
     private static final int SCAN_STREAM_ID = 7011;
     private static final int MIN_EVENT_LENGTH = MessageHeaderDecoder.ENCODED_LENGTH + EventHeaderDecoder.ENCODED_LENGTH;
     private static final long WAIT_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(30);
+    private static final int TRADING_DATE_OFFSET =
+        MessageHeaderDecoder.ENCODED_LENGTH + DayRolledDecoder.tradingDateEncodingOffset();
+    private static final int DAY_ROLLED_LENGTH = MessageHeaderDecoder.ENCODED_LENGTH + DayRolledDecoder.BLOCK_LENGTH;
+    private static final int DAY_RECORD_LENGTH = 16;
 
     private final Aeron aeron;
     private final AeronArchive.Context archiveContext;
@@ -75,6 +88,10 @@ public final class EventStore implements AutoCloseable
     private long nextSeq;
     private long appended;
     private long skipped;
+    /** A DayRolled was just recorded: the next event starts a new segment. */
+    private boolean rollPending;
+    private volatile long segmentRolls;
+    private volatile long lastRollNs;
 
     public EventStore(
         final Aeron aeron, final AeronArchive.Context archiveContext, final Path dir, final int termLength,
@@ -101,14 +118,18 @@ public final class EventStore implements AutoCloseable
      * Opens the stream after the machine has been restored.
      *
      * @param machineLastSeq lastEventSeq of the machine after loading its snapshot (0 if none)
+     * @param snapshotDay the latest day start the loaded snapshot carries (null if none): a member re-seeded from
+     *     a peer's snapshot never recorded that DayRolled but must still resolve DAY_START to it
      */
-    public void open(final long machineLastSeq)
+    public void open(final long machineLastSeq, final EventIndex.Day snapshotDay)
     {
         try
         {
             Files.createDirectories(dir);
             archive = AeronArchive.connect(archiveContext.clone());
-            final List<EventIndex.Segment> valid = loadSegments();
+            final List<EventIndex.Day> fileDays = readDaysFile();
+            final List<EventIndex.Day> scannedDays = new ArrayList<>();
+            final List<EventIndex.Segment> valid = loadSegments(fileDays == null, scannedDays);
             long recordedLast = 0;
             for (final EventIndex.Segment s : valid)
             {
@@ -121,14 +142,12 @@ public final class EventStore implements AutoCloseable
             }
             skipUpTo = recordedLast;
             final long firstSeq = Math.max(recordedLast, machineLastSeq) + 1;
-            for (final EventIndex.Segment s : valid)
-            {
-                index.addSegment(s);
-            }
             startSegment(firstSeq, valid);
+            loadDays(fileDays, scannedDays, Math.max(recordedLast, machineLastSeq), snapshotDay);
             index.ready(true);
-            LOG.info("event store open: recorded up to eventSeq {}, machine at {}, new segment {} from eventSeq {}",
-                recordedLast, machineLastSeq, segment.recordingId(), firstSeq);
+            LOG.info("event store open: recorded up to eventSeq {}, machine at {}, new segment {} from eventSeq {}, " +
+                "{} retained day(s), latest day start {} (trading date {})", recordedLast, machineLastSeq,
+                segment.recordingId(), firstSeq, index.days().length, index.latestDayStart(), index.latestTradingDate());
         }
         catch (final IOException e)
         {
@@ -146,7 +165,7 @@ public final class EventStore implements AutoCloseable
         return appended;
     }
 
-    /** Appends one event (skipping it if already recorded). Allocation-free unless a new segment is needed. */
+    /** Appends one event (skipping it if already recorded). Allocation-free except at a DayRolled or a new segment. */
     public void append(final DirectBuffer buffer, final int offset, final int length)
     {
         final long seq = Events.eventSeq(buffer, offset);
@@ -154,6 +173,14 @@ public final class EventStore implements AutoCloseable
         {
             skipped++;
             return;
+        }
+        if (rollPending)
+        {
+            rollPending = false;
+            if (seq == nextSeq)
+            {
+                rollForDay(seq);
+            }
         }
         if (seq != nextSeq)
         {
@@ -193,6 +220,48 @@ public final class EventStore implements AutoCloseable
             writeEntry(seq, startPosition);
         }
         segment.lastSeq(seq);
+        if (length >= DAY_ROLLED_LENGTH && Events.templateId(buffer, offset) == DayRolledDecoder.TEMPLATE_ID)
+        {
+            onDayRolled(buffer.getInt(offset + TRADING_DATE_OFFSET, ByteOrder.LITTLE_ENDIAN), seq);
+        }
+    }
+
+    /** Segment rolls since start (day boundaries and recoveries from an unusable publication or a gap). */
+    public long segmentRolls()
+    {
+        return segmentRolls;
+    }
+
+    /** Duration of the last segment roll on the service thread, ns. */
+    public long lastRollNs()
+    {
+        return lastRollNs;
+    }
+
+    private void onDayRolled(final int tradingDate, final long seq)
+    {
+        final EventIndex.Day[] old = index.days();
+        if (old.length > 0 && old[old.length - 1].dayRolledSeq() >= seq)
+        {
+            return;
+        }
+        final EventIndex.Day[] next = java.util.Arrays.copyOf(old, old.length + 1);
+        next[old.length] = new EventIndex.Day(tradingDate, seq);
+        index.days(next);
+        writeDaysFile(next);
+        rollPending = true;
+    }
+
+    private void rollForDay(final long firstSeq)
+    {
+        final long start = System.nanoTime();
+        final long oldRecording = segment.recordingId();
+        rollSegment(firstSeq);
+        final long took = System.nanoTime() - start;
+        lastRollNs = took;
+        LOG.info("event segment rolled at the day boundary: recording {} closed, recording {} from eventSeq {} " +
+            "(trading date {}) in {} us", oldRecording, segment.recordingId(), firstSeq, index.latestTradingDate(),
+            TimeUnit.NANOSECONDS.toMicros(took));
     }
 
     /** Total segments purged by retention since start (counted once segments.dat no longer lists them). */
@@ -223,11 +292,19 @@ public final class EventStore implements AutoCloseable
         final EventIndex.Segment[] all = index.segments();
         final int closed = all.length > 0 && all[all.length - 1].isLive() ? all.length - 1 : all.length;
         final long[] stops = new long[closed];
+        final long[] lastSeqs = new long[closed];
         for (int i = 0; i < closed; i++)
         {
             stops[i] = all[i].stopTimestampMs();
+            lastSeqs[i] = all[i].lastSeq();
         }
-        final int hide = retention.purgeCount(stops, closed, nowMs);
+        final EventIndex.Day[] days = index.days();
+        final long[] dayStarts = new long[days.length];
+        for (int i = 0; i < days.length; i++)
+        {
+            dayStarts[i] = days[i].dayRolledSeq();
+        }
+        final int hide = retention.purgeCount(stops, lastSeqs, closed, nowMs, retention.dayCutoffSeq(dayStarts, days.length));
         if (hide > 0)
         {
             index.removeOldest(hide);
@@ -235,7 +312,9 @@ public final class EventStore implements AutoCloseable
             {
                 pendingPurge.add(all[i]);
             }
-            LOG.info("event retention: hiding {} segment(s), first available eventSeq now {}", hide, index.firstSeq());
+            pruneDays(index.firstSeq());
+            LOG.info("event retention: hiding {} segment(s), first available eventSeq now {}, {} day(s) retained",
+                hide, index.firstSeq(), index.days().length);
         }
         int purged = 0;
         while (!pendingPurge.isEmpty())
@@ -307,42 +386,80 @@ public final class EventStore implements AutoCloseable
         }
     }
 
+    /**
+     * Closes the current recording and continues in a new one from firstSeq. The new recording is started
+     * before the old one is stopped, and the index switches in one step, so a consumer never sees a member
+     * without a live segment; a consumer following the old one gets the end of its replay and asks again.
+     */
     private void rollSegment(final long firstSeq)
     {
-        closeCurrentSegment();
-        final List<EventIndex.Segment> all = new ArrayList<>(List.of(index.segments()));
+        final ExclusivePublication oldPublication = publication;
+        final EventIndex.Segment oldSegment = segment;
+        final FileChannel oldIndexFile = indexFile;
         try
         {
-            startSegment(firstSeq, all);
+            createSegment(firstSeq);
         }
         catch (final IOException e)
         {
             throw new UncheckedIOException(e);
         }
+        if (oldPublication != null)
+        {
+            finishRecording(oldPublication, oldSegment.recordingId());
+        }
+        CloseHelper.quietClose(oldIndexFile);
+        try
+        {
+            publishSegments(List.of(index.segments()));
+        }
+        catch (final IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        if (oldSegment != null)
+        {
+            oldSegment.stop();
+        }
+        segmentRolls++;
     }
 
     private void startSegment(final long firstSeq, final List<EventIndex.Segment> existing) throws IOException
     {
-        publication = archive.addRecordedExclusivePublication(channel, EVENTS_STREAM_ID);
+        createSegment(firstSeq);
+        publishSegments(existing);
+    }
+
+    /** Opens a new recorded publication and its index file; the index does not list it yet. */
+    private void createSegment(final long firstSeq) throws IOException
+    {
+        final ExclusivePublication pub = archive.addRecordedExclusivePublication(channel, EVENTS_STREAM_ID);
         final CountersReader counters = aeron.countersReader();
         final long deadline = System.nanoTime() + WAIT_TIMEOUT_NS;
         int counterId;
         idle.reset();
         while ((counterId = RecordingPos.findCounterIdBySession(
-            counters, publication.sessionId(), archive.archiveId())) == CountersReader.NULL_COUNTER_ID)
+            counters, pub.sessionId(), archive.archiveId())) == CountersReader.NULL_COUNTER_ID)
         {
             if (System.nanoTime() > deadline)
             {
+                CloseHelper.quietClose(pub);
                 throw new IllegalStateException("event recording did not start");
             }
             idle.idle();
         }
         final long recordingId = RecordingPos.getRecordingId(counters, counterId);
-        segment = new EventIndex.Segment(recordingId, firstSeq, publication.position(), true);
-        nextSeq = firstSeq;
-        indexFile = FileChannel.open(dir.resolve("seg-" + recordingId + ".idx"),
+        final FileChannel idx = FileChannel.open(dir.resolve("seg-" + recordingId + ".idx"),
             StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        publication = pub;
+        segment = new EventIndex.Segment(recordingId, firstSeq, pub.position(), true);
+        indexFile = idx;
+        nextSeq = firstSeq;
+    }
 
+    /** Writes segments.dat (pending purges, existing, current) and publishes existing + current to the index. */
+    private void publishSegments(final List<EventIndex.Segment> existing) throws IOException
+    {
         final List<long[]> records = new ArrayList<>();
         for (final EventIndex.Segment s : pendingPurge)
         {
@@ -352,9 +469,11 @@ public final class EventStore implements AutoCloseable
         {
             records.add(new long[]{ s.recordingId(), s.firstSeq() });
         }
-        records.add(new long[]{ recordingId, firstSeq });
+        records.add(new long[]{ segment.recordingId(), segment.firstSeq() });
         writeSegmentsFile(records);
-        index.addSegment(segment);
+        final EventIndex.Segment[] next = existing.toArray(new EventIndex.Segment[existing.size() + 1]);
+        next[existing.size()] = segment;
+        index.segments(next);
     }
 
     private void writeSegmentsFile(final List<long[]> records) throws IOException
@@ -365,7 +484,13 @@ public final class EventStore implements AutoCloseable
             b.putLong(r[0]).putLong(r[1]);
         }
         b.flip();
-        final Path tmp = dir.resolve("segments.dat.tmp");
+        writeAtomically("segments.dat", b);
+    }
+
+    /** tmp + fsync + atomic move. */
+    private void writeAtomically(final String name, final ByteBuffer b) throws IOException
+    {
+        final Path tmp = dir.resolve(name + ".tmp");
         try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
             StandardOpenOption.TRUNCATE_EXISTING))
         {
@@ -375,10 +500,15 @@ public final class EventStore implements AutoCloseable
             }
             ch.force(true);
         }
-        Files.move(tmp, dir.resolve("segments.dat"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(tmp, dir.resolve(name), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
-    private List<EventIndex.Segment> loadSegments() throws IOException
+    /**
+     * @param fullScan     scan every segment from its start (the day index must be rebuilt)
+     * @param scannedDays  receives the DayRolled events seen by the scans
+     */
+    private List<EventIndex.Segment> loadSegments(final boolean fullScan, final List<EventIndex.Day> scannedDays)
+        throws IOException
     {
         final List<EventIndex.Segment> result = new ArrayList<>();
         final Path file = dir.resolve("segments.dat");
@@ -435,7 +565,7 @@ public final class EventStore implements AutoCloseable
                     }
                 }
             }
-            final long last = scanTail(s, stop);
+            final long last = fullScan ? scan(recordingId, start, stop, firstSeq, scannedDays) : scanTail(s, stop, scannedDays);
             if (last < firstSeq)
             {
                 continue;
@@ -450,14 +580,14 @@ public final class EventStore implements AutoCloseable
     }
 
     /** Reads the recording from the last trustworthy index entry to its end; returns the last contiguous eventSeq. */
-    private long scanTail(final EventIndex.Segment s, final long stop)
+    private long scanTail(final EventIndex.Segment s, final long stop, final List<EventIndex.Day> days)
     {
         int entry = s.count() - 1;
         while (true)
         {
             final long fromSeq = s.seqAt(entry);
             final long fromPos = s.positionAt(entry);
-            final long last = scan(s.recordingId(), fromPos, stop, fromSeq);
+            final long last = scan(s.recordingId(), fromPos, stop, fromSeq, days);
             if (last >= fromSeq || entry == 0)
             {
                 return last;
@@ -467,8 +597,13 @@ public final class EventStore implements AutoCloseable
         }
     }
 
-    /** Returns the last eventSeq of a contiguous run starting with expectedFirst, or expectedFirst-1. */
-    private long scan(final long recordingId, final long fromPos, final long stop, final long expectedFirst)
+    /**
+     * Returns the last eventSeq of a contiguous run starting with expectedFirst, or expectedFirst-1. DayRolled
+     * events of the run are added to days.
+     */
+    private long scan(
+        final long recordingId, final long fromPos, final long stop, final long expectedFirst,
+        final List<EventIndex.Day> days)
     {
         final long[] state = new long[]{ expectedFirst - 1, 0 };
         final FragmentAssembler assembler = new FragmentAssembler((buffer, offset, length, header) ->
@@ -481,6 +616,10 @@ public final class EventStore implements AutoCloseable
             if (seq == state[0] + 1)
             {
                 state[0] = seq;
+                if (length >= DAY_ROLLED_LENGTH && Events.templateId(buffer, offset) == DayRolledDecoder.TEMPLATE_ID)
+                {
+                    days.add(new EventIndex.Day(buffer.getInt(offset + TRADING_DATE_OFFSET, ByteOrder.LITTLE_ENDIAN), seq));
+                }
             }
             else if (seq > state[0] + 1)
             {
@@ -516,28 +655,151 @@ public final class EventStore implements AutoCloseable
         return state[0];
     }
 
+    /** days.dat: 16-byte LE records (tradingDate:i32, reserved:i32 = 0, dayRolledSeq:i64); null if missing or invalid. */
+    private List<EventIndex.Day> readDaysFile() throws IOException
+    {
+        final Path file = dir.resolve("days.dat");
+        if (!Files.exists(file))
+        {
+            if (Files.exists(dir.resolve("segments.dat")))
+            {
+                LOG.warn("no day index (days.dat); it is rebuilt by scanning the event segments");
+            }
+            return null;
+        }
+        final byte[] bytes = Files.readAllBytes(file);
+        final List<EventIndex.Day> days = new ArrayList<>();
+        final ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        long previous = 0;
+        boolean valid = bytes.length % DAY_RECORD_LENGTH == 0;
+        while (valid && b.remaining() >= DAY_RECORD_LENGTH)
+        {
+            final int date = b.getInt();
+            final int reserved = b.getInt();
+            final long seq = b.getLong();
+            valid = date > 0 && reserved == 0 && seq > previous;
+            previous = seq;
+            days.add(new EventIndex.Day(date, seq));
+        }
+        if (!valid)
+        {
+            LOG.warn("day index days.dat is invalid ({} bytes); it is rebuilt by scanning the event segments", bytes.length);
+            return null;
+        }
+        return days;
+    }
+
+    private void writeDaysFile(final EventIndex.Day[] days)
+    {
+        final ByteBuffer b = ByteBuffer.allocate(DAY_RECORD_LENGTH * days.length).order(ByteOrder.LITTLE_ENDIAN);
+        for (final EventIndex.Day d : days)
+        {
+            b.putInt(d.tradingDate()).putInt(0).putLong(d.dayRolledSeq());
+        }
+        b.flip();
+        try
+        {
+            writeAtomically("days.dat", b);
+        }
+        catch (final IOException e)
+        {
+            LOG.error("cannot write the day index days.dat (rebuilt from the segments on next start)", e);
+        }
+    }
+
+    /**
+     * Merges the day index file with what the scans found (a DayRolled recorded just before a crash may be
+     * missing from the file) and the snapshot's day start, keeping only days this member holds or passed:
+     * dayRolledSeq <= max(recorded, machine) and not before the first retained eventSeq - 1. The snapshot's day
+     * may lie in events this member never recorded (re-seeded): it still counts, the events are served by peers.
+     */
+    private void loadDays(
+        final List<EventIndex.Day> fileDays, final List<EventIndex.Day> scannedDays, final long recordedLast,
+        final EventIndex.Day snapshotDay)
+    {
+        final TreeMap<Long, EventIndex.Day> merged = new TreeMap<>();
+        if (snapshotDay != null && snapshotDay.dayRolledSeq() > 0)
+        {
+            merged.put(snapshotDay.dayRolledSeq(), snapshotDay);
+        }
+        if (fileDays != null)
+        {
+            for (final EventIndex.Day d : fileDays)
+            {
+                merged.put(d.dayRolledSeq(), d);
+            }
+        }
+        for (final EventIndex.Day d : scannedDays)
+        {
+            merged.put(d.dayRolledSeq(), d);
+        }
+        final long floor = index.firstSeq() - 1;
+        final List<EventIndex.Day> kept = new ArrayList<>();
+        for (final EventIndex.Day d : merged.values())
+        {
+            if (d.dayRolledSeq() > recordedLast)
+            {
+                LOG.warn("day index: trading date {} at eventSeq {} is not recorded on this member; dropped",
+                    d.tradingDate(), d.dayRolledSeq());
+            }
+            else if (d.dayRolledSeq() >= floor)
+            {
+                kept.add(d);
+            }
+        }
+        final EventIndex.Day[] days = kept.toArray(new EventIndex.Day[0]);
+        index.days(days);
+        if (fileDays == null || !fileDays.equals(kept))
+        {
+            writeDaysFile(days);
+        }
+    }
+
+    /** Drops the day starts that precede the first retained eventSeq - 1 (their header is gone). */
+    private void pruneDays(final long firstSeq)
+    {
+        final EventIndex.Day[] days = index.days();
+        int from = 0;
+        while (from < days.length && days[from].dayRolledSeq() < firstSeq - 1)
+        {
+            from++;
+        }
+        if (from > 0)
+        {
+            final EventIndex.Day[] next = java.util.Arrays.copyOfRange(days, from, days.length);
+            index.days(next);
+            writeDaysFile(next);
+        }
+    }
+
+    /** Waits until the Archive has recorded everything offered (bounded), then stops the recording. */
+    private void finishRecording(final ExclusivePublication pub, final long recordingId)
+    {
+        final long target = pub.position();
+        final CountersReader counters = aeron.countersReader();
+        final int counterId = RecordingPos.findCounterIdByRecording(counters, recordingId, archive.archiveId());
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (counterId != CountersReader.NULL_COUNTER_ID &&
+            counters.getCounterValue(counterId) < target && System.nanoTime() < deadline)
+        {
+            Thread.yield();
+        }
+        try
+        {
+            archive.stopRecording(pub);
+        }
+        catch (final RuntimeException e)
+        {
+            LOG.debug("stopRecording: {}", e.toString());
+        }
+        CloseHelper.quietClose(pub);
+    }
+
     private void closeCurrentSegment()
     {
         if (publication != null)
         {
-            final long target = publication.position();
-            final CountersReader counters = aeron.countersReader();
-            final int counterId = RecordingPos.findCounterIdByRecording(counters, segment.recordingId(), archive.archiveId());
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (counterId != CountersReader.NULL_COUNTER_ID &&
-                counters.getCounterValue(counterId) < target && System.nanoTime() < deadline)
-            {
-                Thread.yield();
-            }
-            try
-            {
-                archive.stopRecording(publication);
-            }
-            catch (final RuntimeException e)
-            {
-                LOG.debug("stopRecording: {}", e.toString());
-            }
-            CloseHelper.quietClose(publication);
+            finishRecording(publication, segment.recordingId());
             publication = null;
             segment.stop();
         }

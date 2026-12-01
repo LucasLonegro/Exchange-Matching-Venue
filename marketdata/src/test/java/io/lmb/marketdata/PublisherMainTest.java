@@ -67,7 +67,7 @@ class PublisherMainTest
     @Test
     void configurationComesFromTheTopology()
     {
-        final int base = 34990;
+        final int base = 24990;
         final MdConfig c = MdConfig.load(topology(base), 0);
         assertEquals(2, c.shards);
         assertEquals(base, c.retransmitPort);

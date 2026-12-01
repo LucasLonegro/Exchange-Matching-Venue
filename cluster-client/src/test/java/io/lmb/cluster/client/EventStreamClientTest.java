@@ -27,11 +27,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The event stream client against scripted fake members (no cluster): dedupe across members, gap
- * detection, TOO_OLD handling, heartbeat loss, LATEST resolution.
+ * detection, TOO_OLD handling, heartbeat loss, LATEST / DAY_START resolution, end of a followed segment.
  */
 @Timeout(60)
 class EventStreamClientTest
@@ -118,6 +119,66 @@ class EventStreamClientTest
         assertEquals(List.of(42L, 43L), got);
     }
 
+    @Test
+    void tooOldOnEveryMemberIsSurfacedButNotSkipped()
+    {
+        members.get(0).tooOldBelow = 100;
+        members.get(1).tooOldBelow = 90;
+        final List<Long> got = new ArrayList<>();
+        try (ClusterEventStreamClient s = (ClusterEventStreamClient)clients.eventStream(0, 4))
+        {
+            pollUntil(s, got, s::isTooOld);
+            assertEquals(90, s.firstRetainedSeq());
+            assertEquals(1, s.tooOldEvents());
+            assertEquals(4, s.lastEventSeq(), "no jump");
+            final long answers = s.unavailableResponses();
+            pollUntil(s, got, () -> s.unavailableResponses() > answers + 1);   // keeps retrying
+            assertEquals(1, s.tooOldEvents(), "surfaced once per position");
+
+            // a member that has the events again (lagging member caught up / restored) serves them
+            members.get(1).tooOldBelow = -1;
+            members.get(1).script = after -> new long[]{ 5, 6 };
+            pollUntil(s, got, () -> s.lastEventSeq() == 6);
+            assertFalse(s.isTooOld());
+        }
+        assertEquals(List.of(5L, 6L), got);
+    }
+
+    @Test
+    void dayStartIsResolvedOnceAndFailoverContinuesBySeq()
+    {
+        members.get(0).dayStart = 40;
+        members.get(0).script = after -> new long[]{ 41, 42 };
+        members.get(0).heartbeats = false;     // abandoned after the heartbeat timeout
+        members.get(1).dayStart = 30;          // would resolve differently: must not be asked for DAY_START
+        members.get(1).script = after -> new long[]{ 43, 44 };
+        final List<Long> got = new ArrayList<>();
+        try (ClusterEventStreamClient s = (ClusterEventStreamClient)clients.eventStream(0, EventProtocol.DAY_START))
+        {
+            assertEquals(EventProtocol.DAY_START, s.resolvedStart());
+            pollUntil(s, got, () -> s.lastEventSeq() == 44);
+            assertEquals(40, s.resolvedStart());
+        }
+        assertEquals(List.of(EventProtocol.DAY_START), members.get(0).requests);
+        assertEquals(42L, members.get(1).requests.get(0));
+        assertEquals(List.of(41L, 42L, 43L, 44L), got);
+    }
+
+    @Test
+    void endOfAFollowedSegmentAsksTheSameMemberAgain()
+    {
+        members.get(0).endAfterScript = true;    // the live segment closes after these (day roll)
+        members.get(0).script = after -> after == 0 ? new long[]{ 1, 2, 3 } : new long[]{ 4, 5 };
+        final List<Long> got = new ArrayList<>();
+        try (ClusterEventStreamClient s = (ClusterEventStreamClient)clients.eventStream(0, 0))
+        {
+            pollUntil(s, got, () -> s.lastEventSeq() == 5);
+            assertEquals(0, members.get(1).requests.size(), "no failover");
+        }
+        assertEquals(List.of(0L, 3L), members.get(0).requests.subList(0, 2));
+        assertEquals(List.of(1L, 2L, 3L, 4L, 5L), got);
+    }
+
     private static void pollUntil(final EventStreamClient s, final List<Long> got, final BooleanSupplier done)
     {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
@@ -152,6 +213,8 @@ class EventStreamClientTest
         Script script = after -> new long[0];
         long tooOldBelow = -1;
         long lastSeq = 0;
+        long dayStart = 0;
+        boolean endAfterScript;
         boolean heartbeats = true;
         long correlation;
         Publication current;
@@ -195,7 +258,8 @@ class EventStreamClientTest
                     "aeron:udp?endpoint=" + EventProtocol.requestDataEndpoint(b, o) + "|session-id=" + session,
                     EventProtocol.requestDataStreamId(b, o));
                 replays.add(data);
-                final long resolved = after == -1 ? lastSeq : after;
+                final long resolved = after == EventProtocol.LATEST ? lastSeq : after == EventProtocol.DAY_START ? dayStart :
+                    after == EventProtocol.EARLIEST ? 0 : after;
                 final int len = EventProtocol.encodeReplayStarted(buf, 0, correlation, session, resolved, -1,
                     memberId, memberId, 1, lastSeq);
                 offer(current, len);
@@ -210,6 +274,10 @@ class EventStreamClientTest
                     {
                         Thread.yield();
                     }
+                }
+                if (endAfterScript)
+                {
+                    data.close();
                 }
             }, 10);
             final long now = System.nanoTime();

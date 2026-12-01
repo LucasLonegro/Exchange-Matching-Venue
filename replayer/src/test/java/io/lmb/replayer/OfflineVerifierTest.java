@@ -43,7 +43,7 @@ class OfflineVerifierTest
     @BeforeAll
     static void record()
     {
-        shard = new TestShard("offline", 2, 38000);
+        shard = new TestShard("offline", 2, 28000);
         shard.startAll();
         final int leader = shard.awaitLeader();
         long commands = 0;

@@ -1,0 +1,13 @@
+# Hosted profile: nightly prune of the surveillance day files (deploy/hosted/bin/lmb-prune).
+[Unit]
+Description=LMB hosted: prune surveillance day files
+
+[Service]
+Type=oneshot
+User=lmb
+Group=lmb
+Environment=LMB_DATA_DIR=/var/lib/lmb LMB_PRUNE_GZIP_DAYS=2 LMB_PRUNE_KEEP_DAYS=60
+ExecStart=/opt/lmb/current/deploy/hosted/bin/lmb-prune
+Nice=10
+IOSchedulingClass=idle
+SyslogIdentifier=lmb-prune

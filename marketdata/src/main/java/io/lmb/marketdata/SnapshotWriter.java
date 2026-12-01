@@ -48,7 +48,8 @@ public final class SnapshotWriter
             .referencePrice(s.referencePrice).bandLow(s.bandLow).bandHigh(s.bandHigh)
             .closePrice(s.closePrice).previousClose(s.previousClose).volatilityAuctionNs(s.volatilityAuctionNs)
             .closeTradingDate(s.closeTradingDate).priceBandBps(s.priceBandBps).dynamicBandBps(s.dynamicBandBps)
-            .closeSource(MdWire.closeSource(s.closeSource)).stateCause(MdWire.stateCause(s.stateCause));
+            .closeSource(MdWire.closeSource(s.closeSource)).stateCause(MdWire.stateCause(s.stateCause))
+            .sessionId(s.sessionId);
         pos = frame(out, pos, begin.encodedLength());
 
         final int total = bids + asks;

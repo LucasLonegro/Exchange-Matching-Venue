@@ -1,15 +1,19 @@
 package io.lmb.matcher;
 
 import io.lmb.sbe.ClosingPriceDecoder;
+import io.lmb.sbe.CommandAppliedDecoder;
 import io.lmb.sbe.DayRolledDecoder;
 import io.lmb.sbe.ExecType;
 import io.lmb.sbe.ExecutionReportDecoder;
+import io.lmb.sbe.PositionCarriedDecoder;
+import io.lmb.sbe.SymbolDefinedDecoder;
 import io.lmb.sbe.SymbolState;
 import io.lmb.sbe.SymbolStateChangedDecoder;
 import io.lmb.sbe.TradeDecoder;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -20,7 +24,10 @@ import java.util.Set;
  * exactly the two fills it describes with the same matchId, quantity and price; books rebuilt from
  * BookDeltas never cross in CONTINUOUS (checked by the caller through Invariants). Day cycle: every
  * ClosingPrice agrees with the trades of the trading day and the previous close, and no trading day ends
- * (DayRolled) with a trade printed after the symbol's last ClosingPrice.
+ * (DayRolled) with a trade printed after the symbol's last ClosingPrice. Day-start header: DayRolled is
+ * followed by exactly one SymbolDefined (PRE_OPEN, the roll's correlationId) per symbol defined and not removed,
+ * then one PositionCarried per non-zero position rebuilt from the fills, then CommandApplied. Every SymbolDefined
+ * echoes the symbol's last ClosingPrice (price, tradingDate, source; null/0/NULL_VAL when none since definition).
  */
 final class StreamChecker
 {
@@ -34,6 +41,11 @@ final class StreamChecker
     private final Map<Long, Long> todayClose = new HashMap<>();
     private final Map<Long, Long> prevClose = new HashMap<>();
     private final Set<Long> tradedSinceClose = new HashSet<>();
+    private final Map<Long, String> lastClose = new HashMap<>(); // symbol -> "price/date/source" of its last ClosingPrice
+    // day-start header: symbols defined and not removed, net position per "firm/symbol" from the fills
+    private final Set<Long> liveSymbols = new HashSet<>();
+    private final Map<String, Long> positions = new HashMap<>();
+    long headers;
 
     void check(final List<Ev> events)
     {
@@ -73,11 +85,24 @@ final class StreamChecker
                     default -> require(false, "bad close source: " + e);
                 }
                 todayClose.put(sym, c.price());
+                lastClose.put(sym, c.price() + "/" + c.tradingDate() + "/" + c.source());
                 tradedSinceClose.remove(sym);
                 closes++;
             }
+            if (e.is(SymbolDefinedDecoder.TEMPLATE_ID))
+            {
+                final SymbolDefinedDecoder d = e.symbolDefined();
+                final String carried = d.lastClosePrice() + "/" + d.lastCloseTradingDate() + "/" + d.lastCloseSource();
+                require(carried.equals(lastClose.getOrDefault(d.symbolId(), Cmd.NULL + "/0/NULL_VAL")),
+                    "SymbolDefined carries the last close " + lastClose.get(d.symbolId()) + ": " + carried);
+            }
+            if (e.is(SymbolDefinedDecoder.TEMPLATE_ID) && e.symbolDefined().state() != SymbolState.REMOVED)
+            {
+                liveSymbols.add(e.symbolDefined().symbolId());
+            }
             if (e.is(DayRolledDecoder.TEMPLATE_ID))
             {
+                i = checkHeader(events, i);
                 require(tradedSinceClose.isEmpty(), "trading day ended with a stale close for " + tradedSinceClose);
                 for (final Map.Entry<Long, Long> c : todayClose.entrySet())
                 {
@@ -89,9 +114,11 @@ final class StreamChecker
             if (e.is(SymbolStateChangedDecoder.TEMPLATE_ID) && e.stateChanged().newState() == SymbolState.REMOVED)
             {
                 final long sym = e.stateChanged().symbolId();
+                liveSymbols.remove(sym);
                 lastTrade.remove(sym);
                 todayClose.remove(sym);
                 prevClose.remove(sym);
+                lastClose.remove(sym);
                 tradedSinceClose.remove(sym);
             }
             if (e.is(ExecutionReportDecoder.TEMPLATE_ID))
@@ -119,6 +146,7 @@ final class StreamChecker
                 if (er.execType() == ExecType.PARTIAL_FILL || er.execType() == ExecType.FILL)
                 {
                     st[0] += er.lastQty();
+                    positions.merge(er.firmId() + "/" + er.symbolId(), er.sideRaw() == 1 ? er.lastQty() : -er.lastQty(), Long::sum);
                 }
                 st[1] = er.orderQty();
                 require(er.cumQty() == st[0], "cum = sum of fills: " + e);
@@ -141,6 +169,38 @@ final class StreamChecker
                 }
             }
         }
+    }
+
+    /** Checks the header after the DayRolled at index i; returns the index of its last event. */
+    private int checkHeader(final List<Ev> events, final int i)
+    {
+        final DayRolledDecoder rolled = events.get(i).dayRolled();
+        final long corr = rolled.correlationId();
+        final int date = rolled.tradingDate();
+        int k = i + 1;
+        final Set<Long> defined = new HashSet<>();
+        while (events.get(k).is(SymbolDefinedDecoder.TEMPLATE_ID))
+        {
+            final SymbolDefinedDecoder d = events.get(k).symbolDefined();
+            require(d.state() == SymbolState.PRE_OPEN && d.correlationId() == corr, "header definition: " + events.get(k));
+            require(defined.add(d.symbolId()), "symbol defined twice in the header: " + events.get(k));
+            k++;
+        }
+        require(defined.equals(liveSymbols), "header defines " + defined + ", live symbols " + liveSymbols);
+        final Map<String, Long> carried = new LinkedHashMap<>();
+        while (events.get(k).is(PositionCarriedDecoder.TEMPLATE_ID))
+        {
+            final PositionCarriedDecoder p = events.get(k).positionCarried();
+            require(p.tradingDate() == date && p.netPosition() != 0, "header position: " + events.get(k));
+            require(carried.put(p.firmId() + "/" + p.symbolId(), p.netPosition()) == null, "position twice: " + events.get(k));
+            k++;
+        }
+        final Map<String, Long> expected = new HashMap<>(positions);
+        expected.values().removeIf(v -> v == 0);
+        require(expected.equals(new HashMap<>(carried)), "carried " + carried + ", positions from fills " + expected);
+        require(events.get(k).is(CommandAppliedDecoder.TEMPLATE_ID), "header ends the entry: " + events.get(k));
+        headers++;
+        return k - 1;
     }
 
     private static void require(final boolean c, final String msg)

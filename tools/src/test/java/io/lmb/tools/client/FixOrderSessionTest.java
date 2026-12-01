@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** The raw FIX client against a scripted acceptor: framing (BodyLength, CheckSum) and report parsing. */
 class FixOrderSessionTest
 {
-    private static final int PORT = 39900 + (int)(ProcessHandle.current().pid() % 90);
+    private static final int PORT = 29900 + (int)(ProcessHandle.current().pid() % 90);
 
     @Test
     void logonOrderAndExecutionReportsRoundTrip() throws Exception

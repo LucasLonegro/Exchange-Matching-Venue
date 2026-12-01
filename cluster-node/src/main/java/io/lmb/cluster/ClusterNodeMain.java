@@ -24,6 +24,12 @@ public final class ClusterNodeMain
     {
         final Topology topology = Topology.load();
         final NodeConfig config = NodeConfig.from(topology);
+        config.onLogBehindPeers = () ->
+        {
+            // the supervisor (systemd Restart=on-failure, k8s) starts it again and the start-up re-seed runs
+            LOG.error("log behind the peers' purged logs: exiting with status 3 to be restarted and re-seeded");
+            System.exit(3);
+        };
         final ClusterNode node = ClusterNode.launch(config, ShardStateMachineFactory.load());
         NodeMetrics metrics = null;
         if (config.metricsEnabled)

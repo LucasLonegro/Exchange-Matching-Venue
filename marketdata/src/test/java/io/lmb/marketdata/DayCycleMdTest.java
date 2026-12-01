@@ -4,6 +4,7 @@ import io.lmb.api.EventStreamClient;
 import io.lmb.common.Events;
 import io.lmb.marketdata.sbe.CloseSource;
 import io.lmb.marketdata.sbe.ClosingPriceDecoder;
+import io.lmb.marketdata.sbe.InstrumentDefinitionDecoder;
 import io.lmb.marketdata.sbe.ReferencePriceDecoder;
 import io.lmb.marketdata.sbe.SnapshotBeginDecoder;
 import io.lmb.marketdata.sbe.StateCause;
@@ -174,8 +175,17 @@ class DayCycleMdTest
         assertEquals(StateCause.DAY_ROLLOVER, status(msgs.get(rolled)).cause());
         assertEquals(TradingState.PRE_OPEN, status(msgs.get(rolled)).state());
 
+        // the first roll's header repeats that close in the new session (md_seq 3, previousClose null)
+        final int carried1 = indexOf(msgs, close1 + 1, ClosingPriceDecoder.TEMPLATE_ID);
+        assertTrue(carried1 > rolled);
+        assertEquals(3, MdWire.seq(new UnsafeBuffer(msgs.get(carried1)), 0));
+        assertEquals(DAY1, MdWire.messageSessionId(new UnsafeBuffer(msgs.get(carried1)), 0));
+        assertEquals(c1.price(), close(msgs.get(carried1)).price());
+        assertEquals(0, close(msgs.get(carried1)).tradingDate());
+        assertEquals(CloseSource.LAST_TRADE, close(msgs.get(carried1)).source());
+
         // second rollover: no trade that day, the previous close is carried
-        final int close2 = indexOf(msgs, close1 + 1, ClosingPriceDecoder.TEMPLATE_ID);
+        final int close2 = indexOf(msgs, carried1 + 1, ClosingPriceDecoder.TEMPLATE_ID);
         assertTrue(close2 > ref1);
         final ClosingPriceDecoder c2 = close(msgs.get(close2));
         assertEquals(VenueDriver.VOL_PRICE, c2.price());
@@ -187,14 +197,38 @@ class DayCycleMdTest
         assertEquals(refs.get(3)[0], reference(msgs.get(ref2)).referencePrice());
         assertEquals(-1, indexOf(msgs, close2, SymbolStatusDecoder.TEMPLATE_ID), "already PRE_OPEN: no state change");
 
+        // The second DayRolled started session DAY1 + 1: md_seq restarts with the header's definition, a
+        // ReferencePrice carrying the band and a ClosingPrice repeating the last close (previousClose null); the
+        // roll's cause stays in the previous session.
+        assertEquals(DAY1 + 1, builder.session(0));
+        final int start = indexOf(msgs, close2, InstrumentDefinitionDecoder.TEMPLATE_ID);
+        assertTrue(start > ref2);
+        assertEquals(msgs.size() - 3, start, "definition + reference price + close");
+        assertEquals(ReferencePriceDecoder.TEMPLATE_ID, MdWire.templateId(new UnsafeBuffer(msgs.get(start + 1)), 0));
+        final ClosingPriceDecoder carried = close(msgs.get(start + 2));
+        assertEquals(VenueDriver.VOL_PRICE, carried.price());
+        assertEquals(NULL_PRICE, carried.previousClose());
+        assertEquals(DAY1, carried.tradingDate());
+        assertEquals(CloseSource.PREVIOUS_CLOSE, carried.source());
+        assertEquals(3, MdWire.seq(new UnsafeBuffer(msgs.get(start + 2)), 0));
+        for (int i = 0; i < msgs.size(); i++)
+        {
+            final UnsafeBuffer m = new UnsafeBuffer(msgs.get(i));
+            assertEquals(i >= start, MdWire.messageSessionId(m, 0) == DAY1 + 1, "session of message " + i);
+        }
+        assertEquals(1, MdWire.seq(new UnsafeBuffer(msgs.get(start)), 0));
+        assertEquals(refs.get(3)[0], reference(msgs.get(start + 1)).referencePrice());
+        assertEquals(refs.get(3)[1], reference(msgs.get(start + 1)).bandLow());
+        assertEquals(refs.get(3)[2], reference(msgs.get(start + 1)).bandHigh());
+
         final SymbolBook s = builder.symbol(VOL);
         assertEquals(VenueDriver.VOL_PRICE, s.referencePrice());
         assertEquals(refs.get(3)[1], s.bandLow());
         assertEquals(refs.get(3)[2], s.bandHigh());
         assertEquals(VenueDriver.VOL_PRICE, s.closePrice());
         assertEquals(DAY1, s.closeTradingDate());
-        assertEquals(StateCause.DAY_ROLLOVER.value(), s.stateCause());
-        assertEquals(msgs.size(), s.seq());
+        assertEquals(StateCause.NULL_VAL.value(), s.stateCause());
+        assertEquals(3, s.seq());
     }
 
     @Test
@@ -209,11 +243,13 @@ class DayCycleMdTest
         assertEquals(VenueDriver.VOL_PRICE, d.referencePrice());
         assertEquals(refs.get(3)[1], d.bandLow());
         assertEquals(refs.get(3)[2], d.bandHigh());
+        assertEquals(DAY1 + 1, d.sessionId());
+        // after a roll the session starts from the header: the last close (without the one before it), no cause
         assertEquals(VenueDriver.VOL_PRICE, d.closePrice());
-        assertEquals(VenueDriver.VOL_PRICE, d.previousClose());
+        assertEquals(NULL_PRICE, d.previousClose());
         assertEquals(DAY1, d.closeTradingDate());
         assertEquals(CloseSource.PREVIOUS_CLOSE, d.closeSource());
-        assertEquals(StateCause.DAY_ROLLOVER, d.stateCause());
+        assertEquals(StateCause.NULL_VAL, d.stateCause());
         assertEquals(5000, d.priceBandBps());
         assertEquals(100, d.dynamicBandBps());
         assertEquals(VenueDriver.VOL_AUCTION_NS, d.volatilityAuctionNs());
@@ -249,20 +285,22 @@ class DayCycleMdTest
         final byte[] data = StateCheckpoint.serialize(builder, 77);
         StateCheckpoint.write(dir, data);
         final BookBuilder restored = new BookBuilder(new BookBuilderTest.Collector());
-        assertTrue(StateCheckpoint.restore(dir, restored, 77));
+        assertEquals(StateCheckpoint.Result.RESTORED, StateCheckpoint.restore(dir, restored, 77));
         assertArrayEquals(data, StateCheckpoint.serialize(restored, 77));
         final SymbolBook a = builder.symbol(VOL);
         final SymbolBook b = restored.symbol(VOL);
         assertEquals(VenueDriver.VOL_PRICE, b.referencePrice());
         assertEquals(a.bandLow(), b.bandLow());
         assertEquals(a.bandHigh(), b.bandHigh());
-        assertEquals(VenueDriver.VOL_PRICE, b.closePrice());
+        assertEquals(VenueDriver.VOL_PRICE, b.closePrice()); // carried into the new session by the header
         assertEquals(DAY1, b.closeTradingDate());
-        assertEquals(StateCause.DAY_ROLLOVER.value(), b.stateCause());
+        assertEquals(StateCause.NULL_VAL.value(), b.stateCause());
         assertEquals(a.seq(), b.seq());
+        assertEquals(DAY1 + 1, restored.session(0));
         final SnapshotBeginDecoder d = snapshotBegin(b);
+        assertEquals(DAY1 + 1, d.sessionId());
         assertEquals(CloseSource.PREVIOUS_CLOSE, d.closeSource());
-        assertEquals(VenueDriver.VOL_PRICE, d.previousClose());
+        assertEquals(NULL_PRICE, d.previousClose());
         assertEquals(100, d.dynamicBandBps());
         assertEquals(VenueDriver.VOL_AUCTION_NS, d.volatilityAuctionNs());
     }

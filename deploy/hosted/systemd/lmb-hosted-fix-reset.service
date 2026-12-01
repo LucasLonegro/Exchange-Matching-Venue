@@ -1,0 +1,11 @@
+# Hosted profile: nightly reset of the gateway's and drop copy's Artio state (deploy/hosted/bin/lmb-fix-reset).
+[Unit]
+Description=LMB hosted: reset FIX (Artio) state after the day roll
+After=lmb.target
+
+[Service]
+Type=oneshot
+Environment=LMB_DATA_DIR=/var/lib/lmb
+ExecStart=/opt/lmb/current/deploy/hosted/bin/lmb-fix-reset
+TimeoutStartSec=1500
+SyslogIdentifier=lmb-fix-reset

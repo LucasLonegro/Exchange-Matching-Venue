@@ -4,7 +4,8 @@ import java.util.Arrays;
 
 /**
  * This member's view of its materialised event stream: an ordered list of recording segments, each a
- * dense run of eventSeqs held in one Archive recording, with a sparse eventSeq -> position index.
+ * dense run of eventSeqs held in one Archive recording, with a sparse eventSeq -> position index, plus
+ * the day index (trading date and eventSeq of each retained {@code DayRolled}).
  *
  * <p>Written by the clustered service thread (single writer), read by the event stream server thread.
  * Publication is via volatile fields; arrays are never mutated after being published except for slots
@@ -148,7 +149,15 @@ public final class EventIndex
         }
     }
 
+    /** A day start: the eventSeq of a {@code DayRolled} event and the trading date it started. */
+    public record Day(int tradingDate, long dayRolledSeq)
+    {
+    }
+
+    private static final Day[] NO_DAYS = new Day[0];
+
     private volatile Segment[] segments = new Segment[0];
+    private volatile Day[] days = NO_DAYS;
     private volatile boolean ready;
     private volatile int leaderMemberId = -1;
     private volatile boolean leader;
@@ -171,6 +180,37 @@ public final class EventIndex
     {
         final Segment[] old = segments;
         segments = Arrays.copyOfRange(old, Math.min(n, old.length), old.length);
+    }
+
+    /** Replaces the whole segment list in one step (a roll: the old live segment stopped, the new one appended). */
+    void segments(final Segment[] next)
+    {
+        segments = next;
+    }
+
+    /** Retained day starts, oldest first (days whose DayRolled this member holds, plus the loaded snapshot's day start). */
+    public Day[] days()
+    {
+        return days;
+    }
+
+    void days(final Day[] days)
+    {
+        this.days = days;
+    }
+
+    /** eventSeq of the latest DayRolled this member knows, 0 if none (the shard never rolled, or not retained). */
+    public long latestDayStart()
+    {
+        final Day[] d = days;
+        return d.length == 0 ? 0 : d[d.length - 1].dayRolledSeq();
+    }
+
+    /** Trading date (yyyymmdd) of the latest day start, 0 if none. */
+    public int latestTradingDate()
+    {
+        final Day[] d = days;
+        return d.length == 0 ? 0 : d[d.length - 1].tradingDate();
     }
 
     void ready(final boolean ready)

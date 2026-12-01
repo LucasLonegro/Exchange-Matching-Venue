@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Operator CLI for the trading calendar's per-date overrides (holidays, half days) on the control plane.
+
+  lmb-calendar holidays --year 2027 [--dry-run]   load the Euronext Paris closures and half days of a year
+  lmb-calendar list [--year 2027]                 the overrides (dates without one follow the weekday defaults)
+  lmb-calendar set <yyyymmdd> [--closed] [--pre-open HH:MM] [--open-auction HH:MM] [--continuous HH:MM]
+                   [--close-auction HH:MM] [--close HH:MM] [--day-roll HH:MM] [--note TEXT]
+                                                  PUT /api/calendar/<date> ('-' = no such phase that day)
+  lmb-calendar delete <yyyymmdd>                  DELETE /api/calendar/<date> (back to the defaults)
+
+holidays: closed on 1 January, Good Friday, Easter Monday, 1 May, 25 and 26 December (Easter by the Gregorian
+computus); half days on 24 and 31 December (closing auction 14:00, close 14:05, other phases at their defaults).
+Dates that fall on a Saturday or Sunday are skipped (they do not trade anyway). Idempotent: a date whose override
+already says the same (trading day and phase times) is left alone; with --dry-run nothing is written.
+
+Environment: LMB_CONTROLPLANE_URL (http://127.0.0.1:9700), LMB_CONTROLPLANE_TOKEN or LMB_CONTROLPLANE_TOKEN_FILE
+(local default lmb-local-admin).
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+PHASES = ["preOpen", "openAuction", "continuous", "closeAuction", "close", "dayRoll"]
+TIME = re.compile(r"^(([01][0-9]|2[0-3]):[0-5][0-9]|-)$")
+
+
+def token(var, default):
+    f = os.environ.get(var + "_FILE")
+    if f:
+        with open(f, encoding="utf-8") as fh:
+            return fh.read().strip()
+    return os.environ.get(var, default)
+
+
+CP = os.environ.get("LMB_CONTROLPLANE_URL", "http://127.0.0.1:9700").rstrip("/")
+
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(CP + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + token("LMB_CONTROLPLANE_TOKEN", "lmb-local-admin"),
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            text = r.read().decode()
+            return r.status, (json.loads(text) if text else None)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode()
+        try:
+            msg = json.loads(text).get("error") or json.loads(text).get("outcome") or text
+        except (ValueError, AttributeError):
+            msg = text
+        sys.exit(f"lmb-calendar: {method} {CP}{path}: HTTP {e.code}: {msg}")
+    except urllib.error.URLError as e:
+        sys.exit(f"lmb-calendar: cannot reach {CP}: {e.reason}")
+
+
+def easter(year):
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm, Meeus/Jones/Butcher)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return datetime.date(year, month, day + 1)
+
+
+def euronext_paris(year):
+    """[(date, override)] of the year: closures and half days, weekend dates left out."""
+    e = easter(year)
+    closed = [(datetime.date(year, 1, 1), "New Year's Day"), (e - datetime.timedelta(days=2), "Good Friday"),
+              (e + datetime.timedelta(days=1), "Easter Monday"), (datetime.date(year, 5, 1), "Labour Day"),
+              (datetime.date(year, 12, 25), "Christmas Day"), (datetime.date(year, 12, 26), "Boxing Day")]
+    half = [(datetime.date(year, 12, 24), "Christmas Eve half day"), (datetime.date(year, 12, 31), "New Year's Eve half day")]
+    out = [(d, {"tradingDay": False, "note": n}) for d, n in closed]
+    out += [(d, {"tradingDay": True, "closeAuction": "14:00", "close": "14:05", "note": n}) for d, n in half]
+    return sorted([(d, o) for d, o in out if d.weekday() < 5], key=lambda x: x[0])
+
+
+def ymd(d):
+    return int(d.strftime("%Y%m%d"))
+
+
+def same(existing, want):
+    if existing is None or bool(existing.get("tradingDay")) != want["tradingDay"]:
+        return False
+    return all(existing.get(p) == want.get(p) for p in PHASES)
+
+
+def put(date, body):
+    status, row = call("PUT", f"/api/calendar/{date}", body)
+    state = (row or {}).get("status")
+    if status == 202:
+        print(f"{date}: accepted, not executed yet (audit {(row or {}).get('id')}: {state}); check with list")
+    return state
+
+
+def overrides():
+    _, rows = call("GET", "/api/calendar")
+    return {r["tradingDate"]: r for r in rows or []}
+
+
+def describe(r):
+    if not r.get("tradingDay", True):
+        return "closed"
+    times = [f"{p}={r[p]}" for p in PHASES if r.get(p)]
+    return "trading" + (" " + " ".join(times) if times else " (default times)")
+
+
+def date_arg(s):
+    try:
+        datetime.datetime.strptime(s, "%Y%m%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError("date must be yyyymmdd")
+    return int(s)
+
+
+def time_arg(s):
+    if not TIME.match(s):
+        raise argparse.ArgumentTypeError("time must be HH:MM or '-'")
+    return s
+
+
+def main():
+    p = argparse.ArgumentParser(prog="lmb-calendar", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    x = sub.add_parser("holidays")
+    x.add_argument("--year", type=int, required=True)
+    x.add_argument("--dry-run", action="store_true")
+    x = sub.add_parser("list")
+    x.add_argument("--year", type=int)
+    x = sub.add_parser("set")
+    x.add_argument("date", type=date_arg)
+    x.add_argument("--closed", action="store_true")
+    for flag, key in [("--pre-open", "preOpen"), ("--open-auction", "openAuction"), ("--continuous", "continuous"),
+                      ("--close-auction", "closeAuction"), ("--close", "close"), ("--day-roll", "dayRoll")]:
+        x.add_argument(flag, dest=key, type=time_arg)
+    x.add_argument("--note")
+    x = sub.add_parser("delete")
+    x.add_argument("date", type=date_arg)
+    a = p.parse_args()
+
+    if a.cmd == "holidays":
+        if not 1970 <= a.year <= 9999:
+            sys.exit("lmb-calendar: --year out of range")
+        have = overrides()
+        changed = 0
+        for d, want in euronext_paris(a.year):
+            date = ymd(d)
+            label = f"{date} {d.strftime('%a')} {want['note']}: {describe(want)}"
+            if same(have.get(date), want):
+                print(f"ok        {label}")
+                continue
+            changed += 1
+            if a.dry_run:
+                print(f"would set {label}" + (f" (now {describe(have[date])})" if date in have else ""))
+            else:
+                print(f"set       {label}: {put(date, want)}")
+        print(f"{changed} date(s) {'to change' if a.dry_run else 'changed'}, the year's other weekdays follow the defaults")
+    elif a.cmd == "list":
+        for date, r in sorted(overrides().items()):
+            if a.year is None or date // 10000 == a.year:
+                print(f"{date} {datetime.datetime.strptime(str(date), '%Y%m%d').strftime('%a')}  {describe(r):60} {r.get('note') or ''}")
+    elif a.cmd == "set":
+        body = {"tradingDay": not a.closed}
+        for k in PHASES:
+            if getattr(a, k) is not None:
+                body[k] = getattr(a, k)
+        if a.note:
+            body["note"] = a.note
+        print(f"{a.date}: {put(a.date, body)}")
+    elif a.cmd == "delete":
+        _, row = call("DELETE", f"/api/calendar/{a.date}")
+        print(f"{a.date}: {(row or {}).get('status')}")
+
+
+if __name__ == "__main__":
+    main()

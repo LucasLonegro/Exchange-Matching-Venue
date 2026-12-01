@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Overnight release of the venue (docs/operations.md 4.3): verify the new build against today's snapshot,
+# then switch every shard, followers first and leader last, then the other services; roll everything back
+# if a member does not come up or catch up, or the deadline comes near.
+#
+#   scripts/lmb-upgrade <new-release-dir>             run (or continue a run recorded in the state file)
+#   scripts/lmb-upgrade <new-release-dir> --dry-run   check the preconditions and print the plan, change nothing
+#   scripts/lmb-upgrade <new-release-dir> --rollback  roll back the run recorded in the state file
+#
+# Releases are directories (bin/ lib/ ...); the live one is the symlink LMB_UPGRADE_LINK on each host.
+# Steps: 1 preconditions (market closed: every shard rolled to the same trading date and now is before
+# the deadline minus the margin; that day's snapshot taken; every member caught up) -> 2 per shard, copy a
+# follower's member directory to a scratch dir and run the NEW build's VerifyMain <copy> --from-snapshot
+# (must load the snapshot and replay to the end identically) -> 3 per shard: followers, then the leader
+# (one election), each ready and caught up before the next -> the other services. Steps 1-2 change nothing.
+# Exit: 0 upgraded, 1 refused or verification failed (nothing changed), 2 rolled back, 3 rollback incomplete.
+#
+# Environment (defaults fit the bare-metal systemd units):
+#   LMB_TOPOLOGY=/etc/lmb/topology.properties   shards, members, hosts, base ports (lmb.shards, lmb.members)
+#   LMB_UPGRADE_SHARDS="0 1 .."     shards to switch (default all)
+#   LMB_UPGRADE_SERVICES="gateway-0@host ..."   other lmb@ instances, switched after the shards, in order
+#   LMB_UPGRADE_LINK=/opt/lmb/current           the live-release symlink (one per host)
+#   LMB_UPGRADE_DEADLINE=06:30      HH:MM on the trading date (LMB_UPGRADE_TZ=Europe/Paris), or @<epoch>;
+#                                   set it to the pre-open. LMB_UPGRADE_MARGIN_SEC=1800: no step starts later
+#                                   than deadline - margin; past it the run rolls back.
+#   LMB_UPGRADE_STATE=/var/lib/lmb/upgrade/state   progress; a re-run continues or rolls back from it
+#   LMB_UPGRADE_SCRATCH=/var/lib/lmb/upgrade/scratch   verification copies (same filesystem: reflinks)
+#   LMB_UPGRADE_MEMBER_DIR=/var/lib/lmb/cluster-node/shard-{shard}-member-{member}
+#   LMB_UPGRADE_METRICS_URL=http://{host}:{port}/metrics   port = member base port + 9
+#   LMB_UPGRADE_REMOTE="ssh -o BatchMode=yes {host}"   how to run a command on a host; hosts in
+#                                   LMB_UPGRADE_LOCAL_HOSTS (localhost 127.0.0.1 $(hostname)) or an empty
+#                                   LMB_UPGRADE_REMOTE run locally
+#   LMB_UPGRADE_SYSTEMCTL=systemctl  called as: <it> restart lmb@<instance>.service
+#   LMB_UPGRADE_WAIT_READY="<link>/bin/lmb-wait-ready"   called as: <it> <instance> <timeout>
+#   LMB_UPGRADE_VERIFY="java -cp <release>/lib/* io.lmb.replayer.VerifyMain" (JAVA, LMB_UPGRADE_VERIFY_JAVA_OPTS)
+#   LMB_UPGRADE_READY_TIMEOUT=600  LMB_UPGRADE_CATCHUP_SEC=300  LMB_UPGRADE_POLL_SEC=1
+set -uo pipefail
+
+say()  { printf '%s lmb-upgrade: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+warn() { say "WARNING: $*" >&2; }
+die()  { say "ERROR: $*" >&2; exit "${2:-1}"; }
+
+NEW=""; DRY=0; FORCE_ROLLBACK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n) DRY=1 ;;
+    --rollback)   FORCE_ROLLBACK=1 ;;
+    -h|--help)    sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*)           die "unknown option '$1' (see --help)" ;;
+    *)            [ -z "$NEW" ] || die "one release directory only"; NEW="$1" ;;
+  esac
+  shift
+done
+[ -n "$NEW" ] || die "usage: lmb-upgrade <new-release-dir> [--dry-run|--rollback]"
+[ -d "$NEW" ] || die "$NEW is not a directory"
+NEW="$(cd "$NEW" && pwd -P)"
+[ -d "$NEW/lib" ] || die "$NEW has no lib/: not a release"
+
+TOPO="${LMB_TOPOLOGY:-/etc/lmb/topology.properties}"
+LINK="${LMB_UPGRADE_LINK:-/opt/lmb/current}"
+STATE="${LMB_UPGRADE_STATE:-/var/lib/lmb/upgrade/state}"
+SCRATCH="${LMB_UPGRADE_SCRATCH:-/var/lib/lmb/upgrade/scratch}"
+# (templates: a '}' inside ${x:-default} would end the expansion)
+MEMBER_DIR='/var/lib/lmb/cluster-node/shard-{shard}-member-{member}'; MEMBER_DIR="${LMB_UPGRADE_MEMBER_DIR:-$MEMBER_DIR}"
+METRICS_URL='http://{host}:{port}/metrics'; METRICS_URL="${LMB_UPGRADE_METRICS_URL:-$METRICS_URL}"
+REMOTE='ssh -o BatchMode=yes {host}'; REMOTE="${LMB_UPGRADE_REMOTE-$REMOTE}"
+LOCAL_HOSTS="${LMB_UPGRADE_LOCAL_HOSTS:-localhost 127.0.0.1 $(hostname 2>/dev/null) $(hostname -f 2>/dev/null)}"
+SYSTEMCTL="${LMB_UPGRADE_SYSTEMCTL:-systemctl}"
+WAIT_READY="${LMB_UPGRADE_WAIT_READY:-$LINK/bin/lmb-wait-ready}"
+DEADLINE_SPEC="${LMB_UPGRADE_DEADLINE:-06:30}"
+TZONE="${LMB_UPGRADE_TZ:-Europe/Paris}"
+MARGIN="${LMB_UPGRADE_MARGIN_SEC:-1800}"
+READY_TIMEOUT="${LMB_UPGRADE_READY_TIMEOUT:-600}"
+CATCHUP="${LMB_UPGRADE_CATCHUP_SEC:-300}"
+POLL="${LMB_UPGRADE_POLL_SEC:-1}"
+
+# ---- topology ------------------------------------------------------------------------------------------
+declare -A TOPO_KV=()
+if [ -f "$TOPO" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*([^#![:space:]=:][^=:[:space:]]*)[[:space:]]*[=:][[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] &&
+      TOPO_KV["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+  done < "$TOPO"
+else
+  die "topology $TOPO not found (LMB_TOPOLOGY)"
+fi
+topo() { local v="${TOPO_KV[$1]-}"; printf '%s' "${v:-$2}"; }
+NSHARDS="$(topo lmb.shards 1)"; NMEMBERS="$(topo lmb.members 3)"
+SHARDS="${LMB_UPGRADE_SHARDS:-$(seq -s ' ' 0 $((NSHARDS - 1)))}"
+host_of() { topo "lmb.shard.$1.member.$2.host" 127.0.0.1; }
+port_of() { echo $(( $(topo "lmb.shard.$1.member.$2.basePort" $((20000 + 1000 * $1 + 100 * $2))) + 9 )); }
+fill() { local t="$1"; t="${t//\{shard\}/$2}"; t="${t//\{member\}/$3}"; t="${t//\{host\}/$4}"; printf '%s' "${t//\{port\}/$5}"; }
+
+# ---- running things on a host --------------------------------------------------------------------------
+is_local() { [ -z "$REMOTE" ] && return 0; local h; for h in $LOCAL_HOSTS; do [ "$h" = "$1" ] && return 0; done; return 1; }
+on() {  # on <host> <command> [args...]: run it there (arguments quoted for the remote shell)
+  local host="$1"; shift
+  if is_local "$host"; then "$@" < /dev/null; return; fi
+  local -a r; read -ra r <<< "${REMOTE//\{host\}/$host}"
+  "${r[@]}" "$(printf '%q ' "$@")" < /dev/null
+}
+on_words() {  # on_words <host> "<command words>" [args...]: like on, the first argument is word-split
+  local host="$1" words="$2"; shift 2; local -a c; read -ra c <<< "$words"; on "$host" "${c[@]}" "$@"
+}
+link_target() { on "$1" readlink -f "$LINK" 2>/dev/null; }
+set_link() {  # set_link <host> <release>: atomic symlink swap
+  on "$1" ln -sfn "$2" "$LINK.lmb-upgrade" && on "$1" mv -Tf "$LINK.lmb-upgrade" "$LINK"
+}
+
+# ---- metrics --------------------------------------------------------------------------------------------
+declare -A M=()   # M[s.m.name] for the last scrape of shard s
+metric() {  # metric <name> <text>: first sample value (any labels)
+  awk -v n="$1" '!/^#/ && index($0, n) == 1 { r = substr($0, length(n) + 1)
+    if (r ~ /^\{/) r = substr(r, index(r, "}") + 1); else if (r !~ /^[ \t]/) next
+    sub(/^[ \t]+/, "", r); split(r, p, /[ \t]+/); printf "%.0f", p[1]; exit }' <<< "$2"
+}
+scrape() {  # scrape <shard>: fills M for every member; returns 1 if a member does not answer
+  local s="$1" m h body rc=0 k
+  for ((m = 0; m < NMEMBERS; m++)); do
+    h="$(host_of "$s" "$m")"
+    body="$(curl -fsS --max-time 2 "$(fill "$METRICS_URL" "$s" "$m" "$h" "$(port_of "$s" "$m")")" 2>/dev/null)" || body=""
+    for k in role trading_date day_snapshot_date last_event_seq commit_position; do
+      M[$s.$m.$k]="$(metric "lmb_cluster_$k" "$body")"
+    done
+    [ -n "${M[$s.$m.role]}" ] || rc=1
+  done
+  return $rc
+}
+leader_of() {  # leader_of <shard> (after scrape): member with role 2, else nothing
+  local m; for ((m = 0; m < NMEMBERS; m++)); do [ "${M[$1.$m.role]}" = 2 ] && { echo "$m"; return 0; }; done; return 1
+}
+# caught_up <shard> [member]: a leader exists and the member (default every member) has the leader's
+# lastEventSeq and commit position. Sets WHY when not.
+caught_up() {
+  local s="$1" only="${2:-}" l m
+  scrape "$s" || { WHY="a member of shard $s does not serve metrics"; [ -z "$only" ] && return 1; }
+  l="$(leader_of "$s")" || { WHY="shard $s has no leader"; return 1; }
+  for ((m = 0; m < NMEMBERS; m++)); do
+    [ -n "$only" ] && [ "$m" != "$only" ] && continue
+    if [ "${M[$s.$m.last_event_seq]}" != "${M[$s.$l.last_event_seq]}" ] ||
+       [ "${M[$s.$m.commit_position]}" != "${M[$s.$l.commit_position]}" ]; then
+      WHY="node-$s-$m at eventSeq ${M[$s.$m.last_event_seq]:-?} position ${M[$s.$m.commit_position]:-?}, leader node-$s-$l at ${M[$s.$l.last_event_seq]} ${M[$s.$l.commit_position]}"
+      return 1
+    fi
+  done
+}
+wait_caught_up() {  # wait_caught_up <shard> [member]
+  local end=$((SECONDS + CATCHUP)); WHY=""
+  while :; do caught_up "$@" && return 0; [ "$SECONDS" -ge "$end" ] && return 1; sleep "$POLL"; done
+}
+
+# ---- deadline -------------------------------------------------------------------------------------------
+DEADLINE=""
+set_deadline() {  # set_deadline <trading-date yyyymmdd>
+  case "$DEADLINE_SPEC" in
+    @*) DEADLINE="${DEADLINE_SPEC#@}" ;;
+    *)  DEADLINE="$(TZ="$TZONE" date -d "${1:0:4}-${1:4:2}-${1:6:2} $DEADLINE_SPEC" +%s)" ||
+          die "cannot compute the deadline from LMB_UPGRADE_DEADLINE=$DEADLINE_SPEC and trading date $1" ;;
+  esac
+}
+time_left() { echo $(( DEADLINE - MARGIN - $(date +%s) )); }
+
+# ---- state file: "key value" lines, appended; a re-run reads them back -----------------------------------
+st() { printf '%s\n' "$*" >> "$STATE"; sync "$STATE" 2>/dev/null || true; }
+st_get() { awk -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$STATE"; }
+st_has() { grep -qxF -- "$*" "$STATE"; }
+st_finish() { mv -f "$STATE" "$STATE.$1.$(date -u +%Y%m%dT%H%M%SZ)"; }
+
+# ---- plan -----------------------------------------------------------------------------------------------
+# units of shard s in switch order: followers (member order), leader last; "node-S-M host"
+shard_units() {
+  local s="$1" l m; l="$(leader_of "$s" || echo -1)"
+  for ((m = 0; m < NMEMBERS; m++)); do [ "$m" = "$l" ] || echo "node-$s-$m $(host_of "$s" "$m")"; done
+  [ "$l" -ge 0 ] && echo "node-$s-$l $(host_of "$s" "$l")"
+}
+service_units() { local x; for x in ${LMB_UPGRADE_SERVICES:-}; do echo "${x%%@*} $([[ "$x" == *@* ]] && echo "${x#*@}" || echo 127.0.0.1)"; done; }
+
+restart_unit() {  # restart_unit <instance> <host>: restart, wait ready; for a node also caught up
+  local inst="$1" host="$2" s m
+  on_words "$host" "$SYSTEMCTL" restart "lmb@$inst.service" || { WHY="$inst: restart failed"; return 1; }
+  on_words "$host" "$WAIT_READY" "$inst" "$READY_TIMEOUT" || { WHY="$inst: not ready within ${READY_TIMEOUT}s"; return 1; }
+  if [[ "$inst" =~ ^node-([0-9]+)-([0-9]+)$ ]]; then
+    s="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
+    wait_caught_up "$s" "$m" || { WHY="$inst: not caught up within ${CATCHUP}s: $WHY"; return 1; }
+  fi
+}
+
+# ---- rollback -------------------------------------------------------------------------------------------
+rollback() {  # rollback <reason>
+  local reason="$1" h old inst host s rc=0 line
+  [ "$(st_get phase)" = rollback ] || st "phase rollback"
+  say "ROLLING BACK: $reason"
+  while read -r _ h old; do
+    [ -n "$h" ] || continue
+    say "host $h: $LINK -> $old"
+    set_link "$h" "$old" || { warn "host $h: cannot restore $LINK -> $old"; rc=3; }
+  done < <(grep '^link ' "$STATE")
+  # restart what was (being) switched on the old build: shard by shard, followers first, leader last
+  for s in $SHARDS; do
+    scrape "$s" >/dev/null || true
+    while read -r inst host; do
+      st_has "started $inst" || continue
+      st_has "reverted $inst" && continue
+      say "rollback: restart $inst on $host"
+      if restart_unit "$inst" "$host"; then st "reverted $inst"; else warn "rollback: $WHY"; rc=3; fi
+    done < <(shard_units "$s")
+  done
+  while read -r inst host; do
+    [ -n "$inst" ] && st_has "started $inst" && ! st_has "reverted $inst" || continue
+    say "rollback: restart $inst on $host"
+    if restart_unit "$inst" "$host"; then st "reverted $inst"; else warn "rollback: $WHY"; rc=3; fi
+  done < <(service_units)
+  if [ "$rc" -ne 0 ]; then
+    die "ROLLBACK INCOMPLETE after: $reason. State kept in $STATE; fix the members named above (old release $(st_get old)), then re-run with --rollback" 3
+  fi
+  st "phase rolledback"; st_finish rolledback
+  die "rolled back to the previous release after: $reason" 2
+}
+
+# ---- switch ---------------------------------------------------------------------------------------------
+switch_unit() {  # switch_unit <instance> <host>
+  local inst="$1" host="$2" cur
+  st_has "done $inst" && return 0
+  [ "$(time_left)" -gt 0 ] || rollback "deadline $(date -d "@$DEADLINE" '+%F %T %Z') minus ${MARGIN}s reached before $inst"
+  if ! grep -q "^link $host " "$STATE"; then
+    cur="$(link_target "$host")" || rollback "host $host: cannot read $LINK"
+    [ "$cur" = "$NEW" ] && cur="$(st_get old)"
+    st "link $host $cur"
+  fi
+  if [ "$(link_target "$host")" != "$NEW" ]; then
+    say "host $host: $LINK -> $NEW"
+    set_link "$host" "$NEW" || rollback "host $host: cannot switch $LINK"
+  fi
+  st "started $inst"
+  say "restart $inst on $host"
+  restart_unit "$inst" "$host" || rollback "$WHY"
+  st "done $inst"
+  say "  $inst up on the new release"
+}
+
+run_switch() {
+  local s inst host
+  for s in $SHARDS; do
+    scrape "$s" >/dev/null || true
+    while read -r inst host; do switch_unit "$inst" "$host"; done < <(
+      scrape "$s" >/dev/null; shard_units "$s" | while read -r i h; do st_has "done $i" || echo "$i $h"; done)
+    # the leader may have moved during the shard's restarts: every member must be done
+    while read -r inst host; do switch_unit "$inst" "$host"; done < <(shard_units "$s")
+    wait_caught_up "$s" || rollback "shard $s not caught up after the switch: $WHY"
+  done
+  while read -r inst host; do [ -n "$inst" ] && switch_unit "$inst" "$host"; done < <(service_units)
+  st "phase done"; st_finish done
+  say "UPGRADED to $NEW: shards $SHARDS${LMB_UPGRADE_SERVICES:+ and $LMB_UPGRADE_SERVICES}"
+  exit 0
+}
+
+# ---- preconditions (read-only) ---------------------------------------------------------------------------
+DATE=""; FAILS=()
+preconditions() {
+  local s m l d sd
+  for s in $SHARDS; do
+    scrape "$s" || FAILS+=("shard $s: a member does not serve metrics")
+    l="$(leader_of "$s")" || { FAILS+=("shard $s: no leader"); continue; }
+    d="${M[$s.$l.trading_date]}"; sd=0
+    for ((m = 0; m < NMEMBERS; m++)); do
+      [ -n "${M[$s.$m.role]}" ] || continue
+      [ "${M[$s.$m.trading_date]}" = "$d" ] || FAILS+=("shard $s: node-$s-$m on trading date ${M[$s.$m.trading_date]}, leader on $d")
+      case "${M[$s.$m.day_snapshot_date]}" in
+        "$d") sd=1 ;;
+        0|'') ;;  # restarted since the roll: the gauge is per process
+        *) FAILS+=("shard $s: node-$s-$m day snapshot ${M[$s.$m.day_snapshot_date]} != trading date $d") ;;
+      esac
+    done
+    [ "${d:-0}" != 0 ] || { FAILS+=("shard $s: never rolled"); continue; }
+    [ "$sd" = 1 ] || FAILS+=("shard $s: no member reports the day snapshot of $d (lmb_cluster_day_snapshot_date; take one: ClusterTool <cluster-dir> snapshot)")
+    if [ -z "$DATE" ]; then DATE="$d"; elif [ "$DATE" != "$d" ]; then FAILS+=("shard $s on trading date $d, others on $DATE (a roll missed?)"); fi
+    wait_caught_up "$s" || FAILS+=("shard $s not caught up: $WHY")
+  done
+  if [ -n "$DATE" ]; then
+    set_deadline "$DATE"
+    [ "$(time_left)" -gt 0 ] || FAILS+=("market not closed: trading date $DATE, deadline $(date -d "@$DEADLINE" '+%F %T %Z') minus ${MARGIN}s has passed (LMB_UPGRADE_DEADLINE)")
+  fi
+}
+
+verify_shard() {  # verify_shard <shard>: the new build replays a follower's copy from its latest snapshot
+  local s="$1" l m f="" h src dst out rc
+  scrape "$s" >/dev/null; l="$(leader_of "$s")"
+  for ((m = 0; m < NMEMBERS; m++)); do [ "$m" != "$l" ] && { f="$m"; break; }; done
+  [ -n "$f" ] || f="$l"
+  h="$(host_of "$s" "$f")"; src="$(fill "$MEMBER_DIR" "$s" "$f" "$h" "")"; dst="$SCRATCH/shard-$s/${src##*/}"
+  say "verify shard $s: copy node-$s-$f $src -> $h:$dst, replay with $NEW"
+  on "$h" rm -rf "$SCRATCH/shard-$s" && on "$h" mkdir -p "$SCRATCH/shard-$s" &&
+    on "$h" cp -a --reflink=auto "$src" "$dst" || { on "$h" rm -rf "$SCRATCH/shard-$s"; return 1; }
+  if [ -n "${LMB_UPGRADE_VERIFY:-}" ]; then
+    out="$(on_words "$h" "$LMB_UPGRADE_VERIFY" "$dst" --from-snapshot --shard "$s" 2>&1)"; rc=$?
+  else
+    local -a jo; read -ra jo <<< "${LMB_UPGRADE_VERIFY_JAVA_OPTS:-}"
+    out="$(on "$h" "${JAVA:-java}" "${jo[@]}" -cp "$NEW/lib/*" io.lmb.replayer.VerifyMain "$dst" --from-snapshot --shard "$s" 2>&1)"; rc=$?
+  fi
+  on "$h" rm -rf "$SCRATCH/shard-$s"
+  printf '%s\n' "$out" | sed 's/^/    /'
+  [ "$rc" -eq 0 ] && grep -q '^OK ' <<< "$out" && grep -q 'from snapshot at' <<< "$out" && return 0
+  say "verify shard $s FAILED (exit $rc): the new build cannot load today's snapshot or diverges on the replay"
+  return 1
+}
+
+print_plan() {
+  local s inst host
+  say "plan: $NEW (live link $LINK), trading date ${DATE:-?}, deadline ${DEADLINE:+$(date -d "@$DEADLINE" '+%F %T %Z')} minus ${MARGIN}s"
+  for s in $SHARDS; do say "  verify shard $s: VerifyMain <copy of a follower> --from-snapshot (new build)"; done
+  for s in $SHARDS; do
+    while read -r inst host; do say "  switch $inst on $host: link, restart, ready, caught up"; done < <(shard_units "$s")
+  done
+  while read -r inst host; do [ -n "$inst" ] && say "  switch $inst on $host: link, restart, ready"; done < <(service_units)
+  say "  on failure or deadline: link back, restart the switched units in the same order"
+}
+
+# ---- main -----------------------------------------------------------------------------------------------
+mkdir -p "$(dirname "$STATE")" || die "cannot create $(dirname "$STATE")"
+exec 9>"$STATE.lock"
+flock -n 9 || die "another lmb-upgrade is running ($STATE.lock)"
+
+if [ -f "$STATE" ]; then
+  [ "$(st_get new)" = "$NEW" ] || die "the state file $STATE records a run of $(st_get new): finish it (re-run with that release, or --rollback) first"
+  [ "$DRY" -eq 1 ] && { say "dry run: a run is recorded in $STATE (phase $(st_get phase)):"; sed 's/^/    /' "$STATE"; exit 0; }
+  DEADLINE="$(st_get deadline)"
+  if [ "$FORCE_ROLLBACK" -eq 1 ] || [ "$(st_get phase)" = rollback ]; then 
+    [ "$FORCE_ROLLBACK" -eq 1 ] && rollback "requested (--rollback)"; rollback "an interrupted rollback"
+  fi
+  say "continuing the run recorded in $STATE"
+  [ "$(time_left)" -gt 0 ] || rollback "deadline passed while the run was interrupted"
+  run_switch
+fi
+[ "$FORCE_ROLLBACK" -eq 0 ] || die "nothing to roll back: no run recorded in $STATE (to undo a finished upgrade, run lmb-upgrade <old-release>)"
+
+preconditions
+for s in $SHARDS; do
+  while read -r _ h; do
+    t="$(link_target "$h")" || { FAILS+=("host $h: cannot read $LINK"); continue; }
+    [ "$t" != "$NEW" ] || FAILS+=("host $h already runs $NEW but no run is recorded")
+  done < <(shard_units "$s")
+done
+if [ "$DRY" -eq 1 ]; then
+  print_plan
+  [ ${#FAILS[@]} -eq 0 ] && { say "dry run: preconditions met"; exit 0; }
+  for f in "${FAILS[@]}"; do warn "$f"; done; die "dry run: preconditions NOT met"
+fi
+[ ${#FAILS[@]} -eq 0 ] || { for f in "${FAILS[@]}"; do warn "$f"; done; die "preconditions not met, nothing changed"; }
+say "preconditions met: trading date $DATE, every day snapshot taken, every member caught up, $(( $(time_left) / 60 )) min left"
+print_plan
+for s in $SHARDS; do verify_shard "$s" || die "verification failed on shard $s, nothing changed"; done
+OLD="$(link_target "$(host_of "${SHARDS%% *}" 0)")"
+: > "$STATE"; st "new $NEW"; st "old $OLD"; st "date $DATE"; st "deadline $DEADLINE"; st "phase switching"
+run_switch

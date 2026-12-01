@@ -67,6 +67,21 @@ public final class MdWire
     private static final int TIME_OFFSET = HEADER_LENGTH + SeqHeaderDecoder.transactTimeNsEncodingOffset();
     private static final int SYMBOL_OFFSET = HEADER_LENGTH + SeqHeaderDecoder.symbolIdEncodingOffset();
     private static final int FLAGS_OFFSET = HEADER_LENGTH + SeqHeaderDecoder.flagsEncodingOffset();
+    private static final int MESSAGE_SESSION_OFFSET = HEADER_LENGTH + SeqHeaderDecoder.sessionIdEncodingOffset();
+    private static final int SNAPSHOT_SESSION_OFFSET = HEADER_LENGTH
+        + io.lmb.marketdata.sbe.SnapshotBeginDecoder.sessionIdEncodingOffset();
+
+    /** SeqHeader.sessionId of a sequenced message (messageHeader + body at offset). */
+    public static long messageSessionId(final DirectBuffer b, final int offset)
+    {
+        return b.getInt(offset + MESSAGE_SESSION_OFFSET, ORDER) & 0xFFFF_FFFFL;
+    }
+
+    /** SnapshotBegin.sessionId of a SnapshotBegin message (messageHeader + body at offset). */
+    public static long snapshotSessionId(final DirectBuffer b, final int offset)
+    {
+        return b.getInt(offset + SNAPSHOT_SESSION_OFFSET, ORDER) & 0xFFFF_FFFFL;
+    }
 
     private MdWire()
     {
