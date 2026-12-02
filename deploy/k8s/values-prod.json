@@ -29,5 +29,7 @@
   "posttrade":    {"replicas": 2, "pool": "general", "cpu": 4, "memory": "8Gi", "heap": "4g", "storage": "100Gi", "storageClass": "standard-ssd", "hostNetwork": false, "zone": "spread"},
   "ledger":       {"pool": "general", "cpu": 2, "memory": "4Gi", "heap": "2g", "storage": "50Gi", "storageClass": "standard-ssd", "hostNetwork": false, "zone": "spread"},
   "replayer":     {"pool": "general", "cpu": 2, "memory": "8Gi", "heap": "4g", "hostNetwork": false, "zone": "last"},
+  "_archiver": "Sidecar of every member pod (render.py archiver_sidecar). window: after the 19:00 day roll, before the 07:00 pre-open (Paris). s3Endpoint empty = AWS for s3Region; the post-trade export uses the same S3 settings.",
+  "archiver":     {"cpu": 1, "memory": "1Gi", "heap": "256m", "window": "19:30-06:30", "s3Region": "eu-west-3", "s3Endpoint": "", "s3PathStyle": false},
   "backup":       {"pool": "dr", "cpu": 2, "memory": "8Gi", "heap": "2g", "storage": "1700Gi", "hostNetwork": true}
 }

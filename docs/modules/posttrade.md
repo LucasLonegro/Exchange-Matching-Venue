@@ -7,7 +7,7 @@ after `restartBackoffMs` (the process keeps running).
 
 | Sink | Class | Output | Delivery |
 |---|---|---|---|
-| `tradestore` | `store.TradeStore` | JDBC: `pt_trade`, `pt_fill`, `pt_cursor`, `pt_gap` (H2 file locally, PostgreSQL in prod) | exactly-once (cursor row in the same transaction; inserts idempotent on (shard_id, event_seq)) |
+| `tradestore` | `store.TradeStore` | JDBC: `pt_trade`, `pt_fill`, `pt_cursor`, `pt_gap`, `pt_export_day` (H2 file locally, PostgreSQL in prod); daily files in `lmb-exports` (below) | exactly-once (cursor row in the same transaction; inserts idempotent on (shard_id, event_seq)) |
 | `dropcopy` | `dropcopy.DropCopySink` + `dropcopy.DropCopyEngine` | FIX 4.4 ExecutionReports over Artio (acceptor) | per client cursor; see below |
 | `surveillance` | `surveillance.SurveillanceSink` | JSON lines file per trading day locally, Kafka topic when `lmb.posttrade.kafka.bootstrap` is set | file: exactly-once; Kafka: at-least-once, dedupe on (shard, eventSeq) |
 
@@ -17,6 +17,37 @@ runner logs, reopens the shard at `EARLIEST` and calls `onGap(shard, last, first
 last_seq, first_seq, detected_ts_ns)` in the transaction of the cursor that moves past it, logs a WARN and counts
 `lmb_posttrade_store_gaps`; surveillance writes a Gap record (below). The lost trades are not recovered.
 
+## Trade store: trading date, daily files, retention
+- Trading date: every `pt_trade`/`pt_fill` row has `trading_date` (yyyymmdd), the date of the latest `DayRolled` the
+  store saw on that shard (0 before the first). It is kept in `pt_cursor.trading_date`, committed with the cursor, so a
+  restart continues with it. After a gap that purged a `DayRolled`, rows keep the date of the last one seen until the
+  next one.
+- Export (`store.TradeExporter`, thread `posttrade-export`, own JDBC connection, never the sink thread; first pass one
+  `export.intervalMs` after start). A date D is over once every shard's committed `pt_cursor.trading_date` is later
+  than D (the ledger's statement rule: a shard that jumped over D has passed it; a shard that is down holds D back).
+  Each pass exports, oldest first, the dates that are over, have rows and are not in `pt_export_day`:
+  `trades/<yyyymmdd>/firm-<firmId>.csv.gz` per firm with fills, and `trades/<yyyymmdd>/tape.csv.gz` (always, header
+  only if the date has fills but no Trade rows), in bucket `export.bucket` through `ObjectStores.open` (`lmb.s3.*`,
+  docs/modules/objectstore.md). `putIfAbsent` with `content-sha256` = SHA-256 of the uncompressed CSV and metadata
+  `trading-date`, `rows`; `ALREADY_PRESENT` counts as done, so a re-run is idempotent. Then one
+  `pt_export_day(trading_date, trades, fills, firms, exported_ts_ns)` row. Date 0 exports as `trades/00000000/`.
+  Dates without rows have no files.
+- Store errors (or the database down): WARN, `lmb_posttrade_export_failures_total`, the pass stops (later dates wait, order is
+  kept) and the next pass comes after a backoff (1 s doubling to 5 min, then `intervalMs` again). Never a sink failure.
+- `CONFLICT` (the key exists with other content): ERROR once per key per process, `lmb_posttrade_export_conflicts_total`,
+  the date is not done (retried each pass, its rows are never purged) and the pass goes on with later dates.
+- Firm file columns: `time_utc,ts_ns,shard,symbol_id,side,price_cents,quantity,cl_ord_id,exec_id,liquidity`
+  (`time_utc` ISO-8601 UTC with nanoseconds, side `B`/`S`, liquidity `M`/`T`/`A`/`N`), ordered by ts_ns, shard,
+  eventSeq. Only the firm's own fills: no counterparty firm, session or order. Tape columns:
+  `time_utc,ts_ns,symbol_id,price_cents,quantity,aggressor_side,auction` (aggressor `B`/`S`/empty, auction `Y`/`N`),
+  every Trade, no firm identifiers. Prices as stored (cents); `\n` line ends; header row first.
+- Retention, checked after each export pass: a date is purgeable when its export is done and it is more than
+  `retentionDays` calendar days before the latest trading date in the store (max `pt_cursor.trading_date`; not the
+  wall clock, so a stopped venue deletes nothing; date 0 is purgeable once exported). `purgeEnabled=true`: its
+  `pt_trade`/`pt_fill` rows are deleted, one transaction per date (never `pt_cursor`, `pt_gap`, `pt_export_day`),
+  INFO, `lmb_posttrade_store_purged_rows_total`. `false` (default, every profile): INFO once per trading day with the dates
+  and row counts that would go, and `lmb_posttrade_store_purgeable_rows`.
+
 ## Classes
 | Class | Role |
 |---|---|
@@ -24,6 +55,7 @@ last_seq, first_seq, detected_ts_ns)` in the transaction of the cursor that move
 | `PostTrade` | one instance, usable in-process: builds the enabled sinks, runners, drop copy engine, metrics endpoint |
 | `io.lmb.api.SinkRunner` (common) | thread per sink: polls a stream per shard, drops redeliveries (eventSeq <= cursor), fails the sink on a gap (`onGap` instead when the cursor is purged), restarts it |
 | `io.lmb.api.PostTradeSink` (common) | sink SPI: `open` returns the durable cursor per shard, `onEvent`, `doWork`, `close(clean)` |
+| `store.TradeExporter` | daily trade files and trade store retention, on its own thread |
 | `CursorFile` | key=value + CRC32 checkpoint file, tmp + fsync + atomic rename |
 | `PostTradeMetrics` | `lmb_posttrade_*` Prometheus metrics |
 
@@ -92,6 +124,12 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.db.user` / `.password` | `sa` / empty | |
 | `lmb.posttrade.tradestore.commitIntervalMs` | 100 | |
 | `lmb.posttrade.tradestore.commitBatch` | 1000 | |
+| `lmb.posttrade.tradestore.retentionDays` | 30 | calendar days kept before the latest trading date |
+| `lmb.posttrade.tradestore.purgeEnabled` | false | delete purgeable dates; false = report only |
+| `lmb.posttrade.export.enabled` | false | daily trade files |
+| `lmb.posttrade.export.bucket` | `lmb-exports` | |
+| `lmb.posttrade.export.intervalMs` | 60000 | export/retention pass interval |
+| `lmb.s3.*` | see objectstore.md | object store (`lmb.s3.localDir` = local directory instead of S3) |
 | `lmb.posttrade.dropcopy.enabled` | true | |
 | `lmb.posttrade.access.url` | none (required) | access service directory (`http://host:9760`) |
 | `lmb.symbols.url`, `.token`, `.pollMs` | every control plane instance, `lmb-local-symbols`, 5000 | the control plane's symbol directory, for the drop copy's tickers; `PostTradeMain` waits for a first snapshot (or its cache, `<dataDir>/symbol-directory.json`) |
@@ -111,6 +149,11 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.surveillance.file` | `<dataDir>/surveillance.jsonl` | stem of the day files `surveillance-<yyyymmdd>.jsonl` |
 | `lmb.posttrade.surveillance.checkpointIntervalMs` | 1000 | flush / fsync / Kafka cursor interval |
 
+## Metrics (trade store export and retention)
+`lmb_posttrade_export_failures_total` (failed passes), `_export_conflicts_total`, `_export_files_total` (uploaded), `_export_last_date`
+(yyyymmdd), `_export_pending_days` (over, not exported), `lmb_posttrade_store_purged_rows_total`,
+`lmb_posttrade_store_purgeable_rows` (with `purgeEnabled=false`).
+
 ## Running
 `java -cp <classpath> -Dlmb.topology=<file> -Dlmb.instance.id=0 io.lmb.posttrade.PostTradeMain`. Prints
 `LMB_READY posttrade <instance>` once every enabled sink has caught up with every shard. SIGTERM: runners stop and
@@ -118,14 +161,19 @@ close their sinks cleanly (final commit, checkpoint, FIX logouts), then the FIX 
 connection.
 
 ## Tests
-`./mvnw -q -pl posttrade test` (19 tests, no Docker or network): TradeStoreTest 7 (incl. a purged range: one `pt_gap`
-row, not repeated after a restart), CursorFileTest 1,
-DropCopySinkTest 5 (per-firm/ALL filtering over a real FIX initiator, catch-up then live, refused logons, clean restart
+`./mvnw -q -pl posttrade test` (28 tests, no Docker or network): TradeStoreTest 8 (incl. a purged range: one `pt_gap`
+row, not repeated after a restart), TradeExportTest 5 (H2 + FileObjectStore: trading date stamped and kept across a
+restart, a shard that never rolled stays at 0; a date exported only once every shard passed it, firm file without
+counterparty, tape without firms; idempotent re-run and CONFLICT; store down then back with a failure inside a day:
+catch-up in date order; retention off reports only, on deletes only exported dates more than `retentionDays` before
+the latest trading date), CursorFileTest 1,
+DropCopySinkTest 8 (per-firm/ALL filtering over a real FIX initiator, catch-up then live, refused logons, clean restart
 without resend, SELF_TRADE cancel in Text(58), firm logons needing the DROP_COPY scope), SurveillanceSinkTest 5 (record
 content, recovery from lost and torn writes with redelivery, SELF_TRADE cancel record, Gap record not repeated after a
 restart, day-file switch at DayRolled with a lagging shard, restart mid-day from the newest file with the old one
 deleted, live switch),
-PostTradeTest 1 (local profile end to end: READY line, metrics endpoint, restart on the same data dir without duplicates).
+PostTradeTest 1 (local profile end to end: READY line, metrics endpoint, restart on the same data dir without duplicates,
+the daily export of date 0 to `lmb.s3.localDir` after both shards rolled).
 Ports: drop copy tests FIX 27000-27049, PostTradeTest FIX 27050-27089 and metrics 27150-27189 (test ports stay below the kernel ephemeral range, 32768+).
 
 ## Known gaps
@@ -140,4 +188,10 @@ Ports: drop copy tests FIX 27000-27049, PostTradeTest FIX 27050-27089 and metric
 - The file date comes only from DayRolled events: after a gap that purged the DayRolled, records stay in the previous
   day's file until the next roll.
 - `PostTradeMain` is not tested as a separate process (SIGTERM); its ready logic is tested in-process.
-- No S3/WORM archiver or ClickHouse loader (listed in ARCHITECTURE.md 5.5); schema migration has no cross-instance lock.
+- No ClickHouse loader (listed in ARCHITECTURE.md 5.5); schema migration has no cross-instance lock.
+- Daily files: presigned download URLs for clients are not done. The exporter does not migrate the schema: its passes
+  fail (WARN, counted) until the trade store sink has opened once. A shard added later (no `pt_cursor` row yet) is not
+  seen by the "date is over" rule until the store opens with it; a shard that stops rolling holds every later export
+  (and so retention) back. A date's rows written after a gap that purged its `DayRolled` are filed under the
+  previous date. Two instances on one database export the same files (idempotent) with their own cursors.
+- Retention never deletes the export files; `pt_export_day` rows are kept.

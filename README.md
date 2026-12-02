@@ -8,7 +8,8 @@ service either sends commands into a shard's log or reads its event stream.
 ```
 participants -> gateways -> [ Raft log -> risk + matcher -> event stream ] -> gateways (exec reports)
                                ^      (one shard, Aeron Cluster)        |-> market data publishers
- feed handlers -> NBBO consolidator                                     |-> post-trade (drop copy, Kafka, archive)
+ feed handlers -> NBBO consolidator                                     |-> post-trade (trade store and files, drop copy)
+                                                                        |-> archiver (closed days to S3, Object Lock)
                                                                         |-> ledger (positions, PnL, daily statements)
  control plane (reference data, schedule, risk limits)                  +-> shadow replayer (verifies the log)
 ```
@@ -43,7 +44,7 @@ scripts/local-logs.sh gateway-0 -f    # follow one process's log
 scripts/local-down.sh                 # stop everything (add --wipe to delete data/local)
 ```
 
-The default local profile has 15 JVMs, with two of everything that replicates:
+The default local profile has 16 JVMs, with two of everything that replicates:
 
 | Process | Count |
 |---|---|
@@ -55,6 +56,7 @@ The default local profile has 15 JVMs, with two of everything that replicates:
 | Post-trade | 1 |
 | Ledger | 1 |
 | Shadow replayer | 1 per shard |
+| Archiver (closed days to the S3 bucket) | 1 |
 
 Variants:
 - `scripts/local-up.sh --minimal` starts one shard with one member and one of each service.
@@ -65,6 +67,9 @@ Variants:
 - `scripts/local-up.sh --members 3` runs 3 members per shard. With only 2 members a shard cannot
   survive losing one, so use this for failover drills (`scripts/kill-leader.sh <shard>`).
 - `scripts/local-up.sh --dry-run` prints every command line and starts nothing.
+- S3: by default both buckets (`lmb-worm`: the archived days; `lmb-exports`: daily trade files) are directories
+  under `data/local/s3`; `--full` uses the MinIO of `deploy/local/docker-compose.yml`. `--no-archiver` drops the
+  archiver (event retention then purges nothing).
 - `scripts/local-up.sh --help` lists all options.
 
 Main local endpoints:
@@ -78,6 +83,7 @@ Main local endpoints:
 | Post-trade | drop copy FIX `9800`, metrics `9810` |
 | Ledger | metrics `9820`; daily statements in `data/local/ledger/0/statements` |
 | Replayer | metrics `9900+shard` |
+| Archiver | metrics `9830` |
 
 `i` is the instance number. Logs are in `data/local/logs/<name>.log`.
 
@@ -105,9 +111,11 @@ scripts/load-test.sh                  # latency percentiles at 1000 orders/s for
 | `feeds/` | Feed handler SPI, simulated external venues, NBBO consolidator (not started by default: the venue sets its own reference prices; `--consolidators N --with-feedsim`) |
 | `controlplane/` | Reference data, limits, admin REST, scheduler, risk-budget allocator |
 | `access/` | Teams, member sessions, hashed API keys, scopes and throttle tiers; the directory gateways poll |
-| `posttrade/` | FIX drop copy, Kafka bridge, WORM archiver, ClickHouse loader |
+| `posttrade/` | Trade store and daily anonymised trade files to S3 (`lmb-exports`), FIX drop copy, Kafka bridge, ClickHouse loader |
 | `ledger/` | Cash, positions, average cost, PnL, nightly marks at the official close, daily statements |
 | `replayer/` | Shadow replayer (re-runs the log and compares hashes), backtester, log verifier |
+| `objectstore/` | Write-once object store: S3 (AWS SDK v2, tested on MinIO) and a local-directory implementation |
+| `archiver/` | Uploads the members' closed trading days to the Object Lock bucket `lmb-worm`; the members purge only what it confirmed |
 | `tools/` | Smoke test, load generator, CLI clients |
 | `dist/` | Collects every jar; `scripts/lmb-run <main-class>` runs a service from it |
 | `scripts/` | Local up/down/status/logs, kill-leader, smoke and load tests, `lmb-team` (onboarding) |
@@ -118,7 +126,8 @@ scripts/load-test.sh                  # latency percentiles at 1000 orders/s for
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the contract: module ownership, command and event
   semantics, matcher behaviour, and the requirements for each service.
 - [docs/operations.md](docs/operations.md) covers running the system: local profiles and configuration,
-  production placement (bare metal and Kubernetes), monitoring, runbooks, DR, and capacity.
+  production placement (bare metal, Kubernetes, the small hosted profile), monitoring, runbooks (including the S3
+  archive and the trade files), DR, and capacity.
 - [docs/modules/](docs/modules/) has one design note per module, including its known gaps.
 
 ## Status

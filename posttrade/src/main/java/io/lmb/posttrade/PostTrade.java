@@ -8,6 +8,8 @@ import io.lmb.common.SymbolDirectory;
 import io.lmb.common.SymbolDirectorySource;
 import io.lmb.posttrade.dropcopy.DropCopyEngine;
 import io.lmb.posttrade.dropcopy.DropCopySink;
+import io.lmb.objectstore.ObjectStores;
+import io.lmb.posttrade.store.TradeExporter;
 import io.lmb.posttrade.store.TradeStore;
 import io.lmb.posttrade.surveillance.JsonLinesOutput;
 import io.lmb.posttrade.surveillance.KafkaOutput;
@@ -43,6 +45,7 @@ public final class PostTrade implements AutoCloseable
     private final List<SinkRunner> runners = new ArrayList<>();
     private final CountDownLatch stopped = new CountDownLatch(1);
     private DropCopyEngine dropCopyEngine;
+    private TradeExporter exporter;
     private HTTPServer metricsServer;
     private boolean closed;
 
@@ -73,6 +76,10 @@ public final class PostTrade implements AutoCloseable
             {
                 add(new TradeStore(config.dbUrl, config.dbUser, config.dbPassword, "tradestore-" + config.instance,
                     config.commitIntervalMs, config.commitBatch, metrics));
+                exporter = new TradeExporter(config.dbUrl, config.dbUser, config.dbPassword,
+                    "tradestore-" + config.instance, () -> ObjectStores.open(config.s3Config, config.exportBucket),
+                    config.dataDir.resolve("export-tmp"), config.exportEnabled, config.retentionDays,
+                    config.purgeEnabled, metrics);
             }
             if (config.dropCopyEnabled)
             {
@@ -100,6 +107,10 @@ public final class PostTrade implements AutoCloseable
             for (final SinkRunner r : runners)
             {
                 r.start();
+            }
+            if (exporter != null)
+            {
+                exporter.start(config.exportIntervalMs);
             }
         }
         catch (final IOException | RuntimeException e)
@@ -188,6 +199,11 @@ public final class PostTrade implements AutoCloseable
         for (final SinkRunner r : runners)
         {
             r.close();
+        }
+        if (exporter != null)
+        {
+            exporter.close();
+            exporter = null;
         }
         if (dropCopyEngine != null)
         {

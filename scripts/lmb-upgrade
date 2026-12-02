@@ -18,7 +18,8 @@
 # Environment (defaults fit the bare-metal systemd units):
 #   LMB_TOPOLOGY=/etc/lmb/topology.properties   shards, members, hosts, base ports (lmb.shards, lmb.members)
 #   LMB_UPGRADE_SHARDS="0 1 .."     shards to switch (default all)
-#   LMB_UPGRADE_SERVICES="gateway-0@host ..."   other lmb@ instances, switched after the shards, in order
+#   LMB_UPGRADE_SERVICES="gateway-0@host ..."   other lmb@ instances, switched after the shards, in order; a name
+#                                   ending in .service is a unit of its own, e.g. lmb-archiver.service@host
 #   LMB_UPGRADE_LINK=/opt/lmb/current           the live-release symlink (one per host)
 #   LMB_UPGRADE_DEADLINE=06:30      HH:MM on the trading date (LMB_UPGRADE_TZ=Europe/Paris), or @<epoch>;
 #                                   set it to the pre-open. LMB_UPGRADE_MARGIN_SEC=1800: no step starts later
@@ -30,7 +31,7 @@
 #   LMB_UPGRADE_REMOTE="ssh -o BatchMode=yes {host}"   how to run a command on a host; hosts in
 #                                   LMB_UPGRADE_LOCAL_HOSTS (localhost 127.0.0.1 $(hostname)) or an empty
 #                                   LMB_UPGRADE_REMOTE run locally
-#   LMB_UPGRADE_SYSTEMCTL=systemctl  called as: <it> restart lmb@<instance>.service
+#   LMB_UPGRADE_SYSTEMCTL=systemctl  called as: <it> restart lmb@<instance>.service (or <name>.service)
 #   LMB_UPGRADE_WAIT_READY="<link>/bin/lmb-wait-ready"   called as: <it> <instance> <timeout>
 #   LMB_UPGRADE_VERIFY="java -cp <release>/lib/* io.lmb.replayer.VerifyMain" (JAVA, LMB_UPGRADE_VERIFY_JAVA_OPTS)
 #   LMB_UPGRADE_READY_TIMEOUT=600  LMB_UPGRADE_CATCHUP_SEC=300  LMB_UPGRADE_POLL_SEC=1
@@ -45,7 +46,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run|-n) DRY=1 ;;
     --rollback)   FORCE_ROLLBACK=1 ;;
-    -h|--help)    sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)    sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*)           die "unknown option '$1' (see --help)" ;;
     *)            [ -z "$NEW" ] || die "one release directory only"; NEW="$1" ;;
   esac
@@ -176,8 +177,9 @@ shard_units() {
 service_units() { local x; for x in ${LMB_UPGRADE_SERVICES:-}; do echo "${x%%@*} $([[ "$x" == *@* ]] && echo "${x#*@}" || echo 127.0.0.1)"; done; }
 
 restart_unit() {  # restart_unit <instance> <host>: restart, wait ready; for a node also caught up
-  local inst="$1" host="$2" s m
-  on_words "$host" "$SYSTEMCTL" restart "lmb@$inst.service" || { WHY="$inst: restart failed"; return 1; }
+  local inst="$1" host="$2" s m unit="lmb@$1.service"
+  [[ "$inst" == *.service ]] && unit="$inst"
+  on_words "$host" "$SYSTEMCTL" restart "$unit" || { WHY="$inst: restart failed"; return 1; }
   on_words "$host" "$WAIT_READY" "$inst" "$READY_TIMEOUT" || { WHY="$inst: not ready within ${READY_TIMEOUT}s"; return 1; }
   if [[ "$inst" =~ ^node-([0-9]+)-([0-9]+)$ ]]; then
     s="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
@@ -199,16 +201,16 @@ rollback() {  # rollback <reason>
   for s in $SHARDS; do
     scrape "$s" >/dev/null || true
     while read -r inst host; do
-      st_has "started $inst" || continue
-      st_has "reverted $inst" && continue
+      st_has "started $inst $host" || continue
+      st_has "reverted $inst $host" && continue
       say "rollback: restart $inst on $host"
-      if restart_unit "$inst" "$host"; then st "reverted $inst"; else warn "rollback: $WHY"; rc=3; fi
+      if restart_unit "$inst" "$host"; then st "reverted $inst $host"; else warn "rollback: $WHY"; rc=3; fi
     done < <(shard_units "$s")
   done
   while read -r inst host; do
-    [ -n "$inst" ] && st_has "started $inst" && ! st_has "reverted $inst" || continue
+    [ -n "$inst" ] && st_has "started $inst $host" && ! st_has "reverted $inst $host" || continue
     say "rollback: restart $inst on $host"
-    if restart_unit "$inst" "$host"; then st "reverted $inst"; else warn "rollback: $WHY"; rc=3; fi
+    if restart_unit "$inst" "$host"; then st "reverted $inst $host"; else warn "rollback: $WHY"; rc=3; fi
   done < <(service_units)
   if [ "$rc" -ne 0 ]; then
     die "ROLLBACK INCOMPLETE after: $reason. State kept in $STATE; fix the members named above (old release $(st_get old)), then re-run with --rollback" 3
@@ -220,7 +222,7 @@ rollback() {  # rollback <reason>
 # ---- switch ---------------------------------------------------------------------------------------------
 switch_unit() {  # switch_unit <instance> <host>
   local inst="$1" host="$2" cur
-  st_has "done $inst" && return 0
+  st_has "done $inst $host" && return 0
   [ "$(time_left)" -gt 0 ] || rollback "deadline $(date -d "@$DEADLINE" '+%F %T %Z') minus ${MARGIN}s reached before $inst"
   if ! grep -q "^link $host " "$STATE"; then
     cur="$(link_target "$host")" || rollback "host $host: cannot read $LINK"
@@ -231,10 +233,10 @@ switch_unit() {  # switch_unit <instance> <host>
     say "host $host: $LINK -> $NEW"
     set_link "$host" "$NEW" || rollback "host $host: cannot switch $LINK"
   fi
-  st "started $inst"
+  st "started $inst $host"
   say "restart $inst on $host"
   restart_unit "$inst" "$host" || rollback "$WHY"
-  st "done $inst"
+  st "done $inst $host"
   say "  $inst up on the new release"
 }
 
@@ -243,7 +245,7 @@ run_switch() {
   for s in $SHARDS; do
     scrape "$s" >/dev/null || true
     while read -r inst host; do switch_unit "$inst" "$host"; done < <(
-      scrape "$s" >/dev/null; shard_units "$s" | while read -r i h; do st_has "done $i" || echo "$i $h"; done)
+      scrape "$s" >/dev/null; shard_units "$s" | while read -r i h; do st_has "done $i $h" || echo "$i $h"; done)
     # the leader may have moved during the shard's restarts: every member must be done
     while read -r inst host; do switch_unit "$inst" "$host"; done < <(shard_units "$s")
     wait_caught_up "$s" || rollback "shard $s not caught up after the switch: $WHY"

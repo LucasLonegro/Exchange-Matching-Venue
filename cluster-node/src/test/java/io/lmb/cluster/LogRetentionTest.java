@@ -24,12 +24,13 @@ class LogRetentionTest
     private static final int COMMAND_BYTES = 4096;
 
     /** Small segments so that a test "day" spans several of them. */
-    private static NodeConfig small(final TestCluster cluster, final int member, final int retainDays)
+    static NodeConfig small(final TestCluster cluster, final int member, final int retainDays)
     {
         final NodeConfig c = cluster.config(member);
         c.snapshotTermLength = 512 * 1024;
         c.archiveSegmentLength = 512 * 1024;
         c.logRetainDays = retainDays;
+        c.purgeRequireArchived = false; // no archiver here: purge as configured (PurgeGateTest covers the gate)
         c.logPurgeIntervalNs = TimeUnit.MILLISECONDS.toNanos(500);
         c.daySnapshotTimeoutNs = TimeUnit.SECONDS.toNanos(5);
         return c;
@@ -162,6 +163,7 @@ class LogRetentionTest
     {
         try (TestCluster cluster = new TestCluster("retain-three", 3, 32200))
         {
+            long awayEnd = 0;
             for (int m = 0; m < 3; m++)
             {
                 cluster.start(small(cluster, m, 1));
@@ -184,6 +186,7 @@ class LogRetentionTest
                     final long e = expected;
                     TestCluster.await("all members at day 1", 30_000, () -> cluster.nodes[away].service().commandsApplied() == e &&
                         cluster.nodes[other].service().commandsApplied() == e);
+                    awayEnd = cluster.nodes[away].commitPosition();
                     cluster.stop(away);
                 }
                 sendBulk(cmd, day * 1000L, 200);
@@ -195,8 +198,11 @@ class LogRetentionTest
                     cluster.nodes[leader].service().daySnapshotsTaken() == d);
             }
             final ClusterNode ln = cluster.nodes[leader];
-            TestCluster.await("leader purged", 10_000, () -> ln.logKeepPosition() > 0 && ln.logStartPosition() > 0);
-            TestCluster.await("other purged", 10_000, () -> cluster.nodes[other].logStartPosition() > 0);
+            // past the end of the away member's log: an earlier purge (one roll back) leaves it able to catch up
+            final long end = awayEnd;
+            assertTrue(end > 0);
+            TestCluster.await("leader purged", 10_000, () -> ln.logKeepPosition() > end && ln.logStartPosition() > end);
+            TestCluster.await("other purged", 10_000, () -> cluster.nodes[other].logStartPosition() > end);
 
             // started without the re-seed (stands for a member that ran partitioned while the peers purged): it
             // cannot catch up; the watchdog sees it and calls the handler (the main exits to be restarted)
@@ -335,7 +341,7 @@ class LogRetentionTest
         }
     }
 
-    private static void roll(final CommandClient cmd, final int tradingDate)
+    static void roll(final CommandClient cmd, final int tradingDate)
     {
         final UnsafeBuffer b = new UnsafeBuffer(new byte[64]);
         final int len = TestMachine.dayRollover(b, tradingDate, tradingDate);
@@ -351,7 +357,7 @@ class LogRetentionTest
     }
 
     /** Large commands (NewOrder plus padding) so that a day fills more than one archive segment. */
-    private static void sendBulk(final CommandClient cmd, final long firstId, final int count)
+    static void sendBulk(final CommandClient cmd, final long firstId, final int count)
     {
         final UnsafeBuffer b = new UnsafeBuffer(new byte[COMMAND_BYTES]);
         for (long id = firstId; id < firstId + count; id++)

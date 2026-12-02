@@ -15,7 +15,9 @@ import java.io.UncheckedIOException;
  * lmb_cluster_last_event_seq, lmb_cluster_first_event_seq, lmb_cluster_election_count,
  * lmb_cluster_snapshot_count, lmb_cluster_commands_applied, lmb_cluster_event_consumers,
  * lmb_cluster_day_start_seq, lmb_cluster_trading_date, lmb_cluster_retained_days,
- * lmb_cluster_event_segments, lmb_cluster_segment_rolls, lmb_cluster_segment_roll_ns and
+ * lmb_cluster_event_segments, lmb_cluster_segment_rolls, lmb_cluster_segment_roll_ns,
+ * lmb_cluster_log_start_position, lmb_cluster_log_purged_bytes, lmb_cluster_log_purge_failures,
+ * lmb_cluster_log_purge_held_bytes, lmb_cluster_purge_held_segments and
  * lmb_cluster_service_time_ns{quantile=p50|p99|p999|max} (per scrape interval).
  */
 public final class NodeMetrics implements AutoCloseable
@@ -69,6 +71,12 @@ public final class NodeMetrics implements AutoCloseable
             node::logBytesPurged, shard, member);
         gauge(registry, "lmb_cluster_log_purge_failures", "Failed log purge passes since start (retried)",
             node::logPurgeFailures, shard, member);
+        gauge(registry, "lmb_cluster_log_purge_held_bytes",
+            "Raft log and snapshot bytes the purge wanted to delete but archived.log does not cover",
+            node::logPurgeHeldBytes, shard, member);
+        gauge(registry, "lmb_cluster_purge_held_segments",
+            "Closed event segments retention selected but archived.log does not cover",
+            node::purgeHeldSegments, shard, member);
         gauge(registry, "lmb_cluster_log_behind_peers", "1 if this running member's log ends before the peers' logs start",
             () -> node.logBehindPeers() ? 1 : 0, shard, member);
         gauge(registry, "lmb_cluster_reseeded", "1 if this start re-seeded the member from the latest snapshot",

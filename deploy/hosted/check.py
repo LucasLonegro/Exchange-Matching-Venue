@@ -7,13 +7,16 @@
   script variable, is a configuration key read by the Java sources (src/main);
 - the JVM heaps of etc/lmb.env x the instances of install.sh, plus non-heap, Aeron, Postgres and the OS, fit the VM;
 - ports (Topology defaults + overrides, Envoy, Postgres) are unique;
-- every unit, instance and executable the profile references exists; the shell scripts parse.
+- every unit, instance and executable the profile references exists; the shell scripts parse;
+- the S3 endpoint (etc/s3.env, and /etc/lmb/s3.env when run on the VM) is set and not this VM (WARNING only).
 """
 import glob
 import os
 import re
+import socket
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -30,6 +33,7 @@ SYSTEM_UNITS = {"postgresql.service", "network-online.target", "time-sync.target
                 "multi-user.target", "lmb.target"}
 
 problems = []
+warnings = []
 
 
 def fail(msg):
@@ -102,8 +106,15 @@ def gb(size):
 
 
 def instances():
-    m = re.search(r'^INSTANCES="([^"]+)"', read(os.path.join(HERE, "install.sh")), re.M)
+    install = read(os.path.join(HERE, "install.sh"))
+    m = re.search(r'^INSTANCES="([^"]+)"', install, re.M)
     return m.group(1).split()
+
+
+def jvms(insts):
+    """The lmb@ instances plus the archiver (its own unit, installed with the bare-metal units)."""
+    bare = re.search(r'^BAREMETAL_UNITS="([^"]+)"', read(os.path.join(HERE, "install.sh")), re.M).group(1).split()
+    return insts + (["archiver-0"] if "lmb-archiver.service" in bare else [])
 
 
 def check_heaps(insts):
@@ -162,12 +173,14 @@ def check_ports(props):
     add("posttrade dropcopy", p("lmb.posttrade.dropCopyFixPort", 9800))
     add("posttrade metrics", p("lmb.posttrade.metricsPort", 9810))
     add("ledger metrics", p("lmb.ledger.metricsPort", 9820))
+    add("archiver metrics", p("lmb.archiver.metricsPort", 9830))
     add("envoy admin", 15201)
     add("postgres", 5432)
     # the defaults above must still be the Java ones
     for f, nums in (("common/src/main/java/io/lmb/common/Topology.java", ["20000", "9100", "9200", "9300", "9500",
                                                                          "9510", "9520", "9700", "9710", "9800", "9810"]),
                     ("ledger/src/main/java/io/lmb/ledger/LedgerConfig.java", ["9820"]),
+                    ("archiver/src/main/java/io/lmb/archiver/ArchiverConfig.java", ["9830"]),
                     ("access/src/main/java/io/lmb/access/AccessConfig.java", ["9750", "9760", "9770"]),
                     ("marketdata/src/main/java/io/lmb/marketdata/MdConfig.java", ["9540", "9550"])):
         src = read(os.path.join(ROOT, f))
@@ -233,15 +246,44 @@ def check_units(insts):
     return len(known)
 
 
+# ---- S3 archive -----------------------------------------------------------------------------------------------
+LOCAL_HOSTS = re.compile(r"^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|0\.0\.0\.0)$", re.I)
+
+
+def check_s3(props):
+    """The archive must be off this VM: warn on a missing or local endpoint (the shipped file and the installed one)."""
+    if props.get("lmb.cluster.purge.requireArchived", "true") != "true":
+        fail("s3: lmb.cluster.purge.requireArchived must stay true (the members purge only what the bucket holds)")
+    if props.get("lmb.posttrade.tradestore.purgeEnabled", "false") != "false":
+        warnings.append("s3: lmb.posttrade.tradestore.purgeEnabled=true deletes trade rows (docs/operations.md 4.12)")
+    me = {socket.gethostname().lower(), socket.getfqdn().lower()}
+    for path in (os.path.join(HERE, "etc", "s3.env"), "/etc/lmb/s3.env"):
+        if not os.path.isfile(path):
+            if path.startswith(HERE):
+                fail("s3: etc/s3.env missing")
+            continue
+        found = re.findall(r"^LMB_S3_ENDPOINT=(.*)$", read(path), re.M)
+        endpoint = found[-1].strip().strip('"') if found else ""
+        if not endpoint:
+            warnings.append(f"s3: LMB_S3_ENDPOINT unset in {path} (AWS default for the region); set it explicitly")
+            continue
+        host = urlparse(endpoint if "://" in endpoint else f"http://{endpoint}").hostname or ""
+        if LOCAL_HOSTS.match(host) or host.lower() in me:
+            warnings.append(f"s3: LMB_S3_ENDPOINT={endpoint} in {path} is this VM; the archive must be off it")
+
+
 def main():
     lits = java_literals()
     props = topology_props()
     insts = instances()
     nkeys = check_keys(props, lits)
-    check_heaps(insts)
+    check_heaps(jvms(insts))
     nports = check_ports(props)
     nunits = check_units(insts)
+    check_s3(props)
     print(f"keys: {nkeys} checked; ports: {nports} unique; units: {nunits} known; instances: {len(insts)}")
+    for w in warnings:
+        print("WARNING:", w)
     for p in problems:
         print("PROBLEM:", p)
     print("OK" if not problems else f"{len(problems)} problem(s)")

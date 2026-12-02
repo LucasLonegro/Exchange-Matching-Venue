@@ -240,6 +240,7 @@ class DaySegmentsTest
         {
             final NodeConfig config = cluster.config(0);
             config.eventRetention = new EventRetention(0, 0, 1, TimeUnit.MILLISECONDS.toNanos(50));
+            config.purgeRequireArchived = false; // no archiver here: retention as configured
             final ClusterVenueClients clients = cluster.clients("dayretention");
             final ClusterNode node = cluster.start(config);
             cluster.awaitLeader();
@@ -286,6 +287,7 @@ class DaySegmentsTest
             cluster.stop(0);
             final NodeConfig byAge = cluster.config(0);
             byAge.eventRetention = new EventRetention(0, 300, 1, TimeUnit.MILLISECONDS.toNanos(50));
+            byAge.purgeRequireArchived = false;
             final ClusterNode aged = cluster.start(byAge);
             cluster.awaitLeader();
             final EventStore agedStore = aged.service().store();

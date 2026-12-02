@@ -44,3 +44,18 @@ scrape_configs:
       - source_labels:
           - "__meta_kubernetes_pod_name"
         target_label: "pod"
+  - job_name: "lmb-archiver"
+    honor_labels: true
+    kubernetes_sd_configs:
+      - role: "pod"
+        namespaces:
+          names:
+            - "lmb"
+    relabel_configs:
+      - source_labels:
+          - "__meta_kubernetes_pod_container_port_name"
+        action: "keep"
+        regex: "archiver-metrics"
+      - source_labels:
+          - "__meta_kubernetes_pod_name"
+        target_label: "pod"

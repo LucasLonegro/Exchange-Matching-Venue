@@ -54,15 +54,18 @@ Stack: Java 21, Aeron Cluster + Archive 1.54, Agrona, SBE, Artio (FIX), grpc-jav
 | `feeds` | `io.lmb.feeds` | Feed handler SPI, simulated external venues, NBBO consolidator. |
 | `controlplane` | `io.lmb.controlplane` | Reference data and limits (PostgreSQL), admin REST, scheduler, risk-budget allocator. |
 | `access` | `io.lmb.access` | Teams, member sessions, hashed API keys (issue, rotate, revoke), scopes, throttle tiers; a polled directory snapshot for gateways and drop copy. Never on the order path. |
-| `posttrade` | `io.lmb.posttrade` | FIX drop copy, Kafka bridge, WORM archiver (S3 Object Lock), ClickHouse loader. |
+| `posttrade` | `io.lmb.posttrade` | Trade store (daily anonymised trade files to S3 `lmb-exports`), FIX drop copy, Kafka bridge, ClickHouse loader. |
 | `ledger` | `io.lmb.ledger` | Cash, positions, average cost, realised and unrealised PnL per firm; nightly marks at the official close; daily statements (PostgreSQL and files). |
 | `replayer` | `io.lmb.replayer` | Shadow replayer (re-executes the log, compares hashes) and backtester. |
+| `objectstore` | `io.lmb.objectstore` | Write-once object store API (`putIfAbsent` by content SHA-256, head, list, get): S3 (AWS SDK v2; MinIO tested) and a local-directory implementation. Depends on no `lmb-*` module. |
+| `archiver` | `io.lmb.archiver` | Uploads each member's closed trading days (event stream, Raft log ranges and day snapshots) to the Object Lock bucket `lmb-worm` and records them in the member's `archived.log`, which releases its purges. Reads member files offline; no Aeron. |
 | `tools` | `io.lmb.tools` | Load generator, latency probe, CLI clients, end-to-end tests. |
 | `dist` | - | Collects every jar into `dist/target/lmb/lib`. `scripts/lmb-run <main>` runs a service from it. |
 | `deploy/`, `scripts/` | - | Local run scripts, docker-compose for infrastructure, production manifests, monitoring. |
 
 Modules depend only on `schemas`, `api-proto`, `common` (and `testkit` in tests), except:
-`cluster-node -> cluster-client`, `gateway/posttrade -> fix-codecs`. Services find the production
+`cluster-node -> cluster-client`, `gateway/posttrade -> fix-codecs`, `posttrade -> objectstore`,
+`archiver -> cluster-node, replayer, objectstore` (nothing depends on the archiver). Services find the production
 implementations at runtime through `ServiceLoader` (`VenueClients.connect`, `ShardStateMachineFactory.load`),
 because `dist` puts everything on one classpath.
 
@@ -260,7 +263,8 @@ Engineering requirements
   deterministic, all members hold the same stream. On restart, events already recorded
   (`eventSeq <= last recorded`) are not appended again while the log replays. The recording rolls to a
   new segment at every day start (first eventSeq = the `DayRolled` seq + 1), so a closed segment is one
-  trading day and retention can keep the last N days.
+  trading day and retention can keep the last N days; it deletes only days the archiver has confirmed in
+  the S3 bucket `lmb-worm` (`lmb.cluster.purge.requireArchived`, default true; section 5.5).
 - Consumers never see Aeron positions. They ask a member for "events after eventSeq N" (or LATEST,
   DAY_START, EARLIEST, resolved by the member) over a small request channel (member base port +
   `EVENT_CONTROL_OFFSET`) and the member starts an Archive replay that follows the live recording. The client (`EventStreamClient`) drops duplicates by `eventSeq`,
@@ -301,6 +305,7 @@ All services are plain `main` classes on the shared classpath. Common convention
 | Post-trade | `io.lmb.posttrade.PostTradeMain` | 1 / 2 |
 | Ledger | `io.lmb.ledger.LedgerMain` | 1 / 1 (exactly one: the only writer of its tables) |
 | Shadow replayer | `io.lmb.replayer.ShadowReplayerMain` | 1 per shard / 1 per shard |
+| Archiver | `io.lmb.archiver.ArchiverMain` | 1 / 1 per host running members |
 | Backtester | `io.lmb.replayer.BacktestMain` | on demand |
 | Load generator | `io.lmb.tools.LoadGeneratorMain` | on demand |
 
@@ -378,10 +383,19 @@ All services are plain `main` classes on the shared classpath. Common convention
   docs/modules/controlplane.md.
 
 ### 5.5 Post-trade, replayer, tools
-- Post-trade sinks are independent event stream consumers with persisted cursors: FIX drop copy
-  (Artio), Kafka topics for clearing/surveillance, raw log and event segments to S3 with Object Lock,
-  decoded events to ClickHouse. Each sink can be disabled (`lmb.posttrade.<sink>.enabled`); the local
-  lite profile writes to files instead of external systems.
+- Post-trade sinks are independent event stream consumers with persisted cursors: the trade store
+  (PostgreSQL), FIX drop copy (Artio), Kafka topics for clearing/surveillance, decoded events to ClickHouse.
+  Each sink can be disabled (`lmb.posttrade.<sink>.enabled`); the local lite profile writes to files instead of
+  external systems. Once every shard has rolled past a trading date, the trade store writes that date's
+  anonymised files to S3 bucket `lmb-exports`: `trades/<yyyymmdd>/firm-<id>.csv.gz` (the firm's own fills) and
+  `tape.csv.gz` (every trade, no firm). It keeps 30 days of rows but deletes only with
+  `lmb.posttrade.tradestore.purgeEnabled=true` (off everywhere). Clients will download the files through
+  presigned URLs (not done). Details: docs/modules/posttrade.md.
+- S3 archive: the bucket `lmb-worm` (Object Lock) is the system of record for past days. The archiver uploads
+  each member's closed trading days overnight (`events/shard-S/<yyyymmdd>/...`, `raftlog/shard-S/<yyyymmdd>/...`)
+  and appends what is confirmed to the member's `archived.log`; with `lmb.cluster.purge.requireArchived=true`
+  (default) members purge event segments, Raft log and snapshots only once they are there. S3 access is the
+  `objectstore` module only. Details: docs/modules/archiver.md, objectstore.md, cluster.md 5.4 and 7.
 - Ledger: one more event stream consumer with a persisted cursor (in the same transaction as its state).
   Per firm and symbol it keeps position, average cost, realised PnL and cash. At each shard's DayRolled it
   marks positions to the official close (the day's last ClosingPrice). Once every shard has ended a
@@ -402,7 +416,8 @@ All services are plain `main` classes on the shared classpath. Common convention
 | Shards x members | 2 x 2 (`deploy/local/topology.properties`) | 16-32 x 3 across three AZs, leaders in one AZ |
 | Media driver | embedded Java, small term buffers | C driver, dedicated cores, optional kernel bypass |
 | Database | H2 file | PostgreSQL HA |
-| Kafka, S3, ClickHouse | disabled or file-backed; optional docker-compose | Kafka/Redpanda, S3 Object Lock, ClickHouse |
+| Kafka, ClickHouse | disabled or file-backed; optional docker-compose | Kafka/Redpanda, ClickHouse |
+| S3 (`lmb-worm` Object Lock, `lmb-exports`) | directories under `data/local/s3` (`lmb.s3.localDir`); `--full`: MinIO of the compose file | S3 off the venue's hosts (hosted: AWS Paris by default), one key per service |
 | Market data | UDP on loopback | multicast A/B through layer-1 fan-out |
 | DR | none | ClusterBackup in a second region |
 

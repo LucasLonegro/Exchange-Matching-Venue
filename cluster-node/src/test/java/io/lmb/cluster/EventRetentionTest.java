@@ -62,6 +62,7 @@ class EventRetentionTest
         {
             final NodeConfig keepOne = cluster.config(0);
             keepOne.eventRetention = new EventRetention(1, 0, 0, TimeUnit.MILLISECONDS.toNanos(50));
+            keepOne.purgeRequireArchived = false; // no archiver here: retention as configured
             final ClusterVenueClients clients = cluster.clients("retention");
 
             // three service starts => segments 1 and 2 closed, 3 live
@@ -124,6 +125,7 @@ class EventRetentionTest
             cluster.stop(0);
             final NodeConfig byAge = cluster.config(0);
             byAge.eventRetention = new EventRetention(0, 300, 0, TimeUnit.MILLISECONDS.toNanos(50));
+            byAge.purgeRequireArchived = false;
             final ClusterNode aged = cluster.start(byAge);
             cluster.awaitLeader();
             final EventStore agedStore = aged.service().store();

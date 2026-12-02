@@ -344,6 +344,87 @@ groups:
         annotations:
           summary: "The market data publisher discarded {{ $value }} checkpoint(s) at start in 24h (older day, ahead of the stream, unreadable) and read that shard from its day start"
           runbook: "docs/operations.md"
+      - alert: "LmbArchiverBehind"
+        expr: "lmb:archiver_pending_units > 0 and on (instance) lmb:archiver_in_window == 1"
+        for: "1h"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Archiver: shard {{ $labels.shard }} member {{ $labels.member }} has {{ $value }} closed unit(s) pending inside the upload window for long (store slow or failing, a unit that cannot be read, a partial day waiting for a peer); its purge stays held (runbook 4.11)"
+          runbook: "docs/operations.md"
+      - alert: "LmbArchiverDayNotArchived"
+        expr: "lmb:archiver_pending_units > 0 and on (instance) lmb:archiver_in_window == 0"
+        for: "1h"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Archiver: the upload window closed with {{ $value }} closed unit(s) of shard {{ $labels.shard }} member {{ $labels.member }} not archived (last archived date: lmb:archiver_last_archived_date); caught up next window, nothing purged meanwhile (runbook 4.11)"
+          runbook: "docs/operations.md"
+      - alert: "LmbArchiverFailing"
+        expr: "(lmb:archiver_backoff_seconds > 0 and on (instance) lmb:archiver_in_window == 1) or lmb:archiver_failures:increase1h > 10"
+        for: "15m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Archiver {{ $labels.instance }} keeps failing on the object store (backoff, or many store errors in 1h): endpoint, credentials, bucket or network (runbook 4.11)"
+          runbook: "docs/operations.md"
+      - alert: "LmbArchiveConflict"
+        expr: "lmb:archiver_conflicts:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "page"
+          profile: "local"
+        annotations:
+          summary: "Archive CONFLICT on shard {{ $labels.shard }} member {{ $labels.member }}: an lmb-worm key holds other content ({{ $value }} in 24h); the unit is not confirmed and its purge stays held. Inspect both objects (runbook 4.11)"
+          runbook: "docs/operations.md"
+      - alert: "LmbPurgeHeld"
+        expr: "lmb:purge_held_segments > 0 or lmb:log_purge_held_bytes > 0"
+        for: "24h"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "Shard {{ $labels.shard }} member {{ $labels.member }}: retention or the Raft log purge has been held for a day (lmb:purge_held_segments, lmb:log_purge_held_bytes): archived.log does not cover it, the disk grows (runbook 4.11)"
+          runbook: "docs/operations.md"
+      - alert: "LmbTradeExportBehind"
+        expr: "lmb:posttrade_export_pending_days > 0"
+        for: "1h"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} trading date(s) over on every shard are not exported to lmb-exports yet (runbook 4.12)"
+          runbook: "docs/operations.md"
+      - alert: "LmbTradeExportFailing"
+        expr: "lmb:posttrade_export_failures:increase1h > 0"
+        for: "30m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} failed trade export passes in 1h (object store or database): later dates wait (runbook 4.12)"
+          runbook: "docs/operations.md"
+      - alert: "LmbTradeExportConflict"
+        expr: "lmb:posttrade_export_conflicts:increase24h > 0"
+        for: "0m"
+        labels:
+          severity: "warning"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} trade file(s) in lmb-exports hold other content than the trade store: that date is not done and its rows are never purged (runbook 4.12)"
+          runbook: "docs/operations.md"
+      - alert: "LmbTradeStorePurgeable"
+        expr: "lmb:posttrade_store_purgeable_rows > 0"
+        for: "1h"
+        labels:
+          severity: "info"
+          profile: "local"
+        annotations:
+          summary: "{{ $value }} trade store rows are exported and past retention but kept (purgeEnabled=false): the database grows; turn the purge on once the exports are checked (runbook 4.12)"
+          runbook: "docs/operations.md"
       - alert: "LmbTargetDown"
         expr: "up{job=~\"lmb-.*\"} == 0"
         for: "30s"

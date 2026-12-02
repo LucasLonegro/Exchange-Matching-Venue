@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # systemd ExecStartPost helper: waits until the unit's current invocation printed "LMB_READY",
 # so `systemctl start lmb@x` returns only once the service is serving (ARCHITECTURE.md section 5).
-#   lmb-wait-ready <instance> [timeout-seconds]
+#   lmb-wait-ready <instance> [timeout-seconds]      unit lmb@<instance>.service
+#   lmb-wait-ready <unit>.service [timeout-seconds]  any other unit, e.g. lmb-archiver.service
 set -euo pipefail
 inst="${1:?instance}"; timeout="${2:-600}"
-unit="lmb@$inst.service"
+case "$inst" in *.service) unit="$inst" ;; *) unit="lmb@$inst.service" ;; esac
 inv="${INVOCATION_ID:-$(systemctl show -p InvocationID --value "$unit")}"
 deadline=$((SECONDS + timeout))
 while [ "$SECONDS" -lt "$deadline" ]; do

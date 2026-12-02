@@ -14,6 +14,7 @@
   <dependencies>
     <dependency><groupId>io.lmb</groupId><artifactId>lmb-common</artifactId></dependency>
     <dependency><groupId>io.lmb</groupId><artifactId>lmb-fix-codecs</artifactId></dependency>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-objectstore</artifactId></dependency>
     <dependency><groupId>org.agrona</groupId><artifactId>agrona</artifactId></dependency>
     <dependency><groupId>uk.co.real-logic</groupId><artifactId>artio-core</artifactId></dependency>
     <dependency><groupId>org.apache.kafka</groupId><artifactId>kafka-clients</artifactId></dependency>

@@ -7,7 +7,7 @@
 #                                     POD_NAME (nodes: shard from LMB_SHARD_ID, member = ordinal;
 #                                     replayer/backup: shard = ordinal)
 #   lmb-service --print <service>-<id>   print the java command line instead of running it
-# Services: node backup gateway marketdata consolidator controlplane access posttrade ledger replayer feedsim
+# Services: node backup gateway marketdata consolidator controlplane access posttrade ledger replayer feedsim archiver
 #
 # Environment (bare metal: /etc/lmb/lmb.env, /etc/lmb/<service>.env, /etc/lmb/instances/<name>.env,
 # sourced in that order; containers: the pod spec). Any LMB_<KEY> is configuration key lmb.<key>.
@@ -27,7 +27,9 @@ id=""; [ "$arg" != "$svc" ] && id="${arg#*-}"
 
 ETC="${LMB_ETC:-/etc/lmb}"
 set -a
-for f in "$ETC/lmb.env" "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
+[ -f "$ETC/lmb.env" ] && . "$ETC/lmb.env"
+case "$svc" in archiver|posttrade) [ -f "$ETC/s3.env" ] && . "$ETC/s3.env" ;; esac
+for f in "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
   # shellcheck disable=SC1090
   [ -f "$f" ] && . "$f"
 done
@@ -48,6 +50,7 @@ case "$svc" in
   ledger)       main=io.lmb.ledger.LedgerMain ;;
   access)       main=io.lmb.access.AccessMain ;;
   replayer)     main=io.lmb.replayer.ShadowReplayerMain ;;
+  archiver)     main=io.lmb.archiver.ArchiverMain; LMB_EXTERNAL_DRIVER=0 ;;   # no Aeron at all
   *) echo "lmb-service: unknown service '$svc'" >&2; exit 64 ;;
 esac
 

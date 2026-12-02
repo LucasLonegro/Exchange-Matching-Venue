@@ -31,6 +31,13 @@ import java.util.concurrent.TimeUnit;
  * segments or recordings with an active replay (a follower or backup catching up); that counts as a failure
  * and is retried later. Runs on the node's agent thread: after every day snapshot, at start, and every
  * {@code intervalNs}; Archive calls are synchronous and local.
+ *
+ * <p>With {@code lmb.cluster.purge.requireArchived} the purge is also bounded by {@link ArchiveLedger} (re-read
+ * at each pass): a term recording moves its start only up to {@code raftCoveredUpTo(its start)} and a snapshot
+ * recording older than keep goes only if {@code snapshotArchived(its log position)} when it is a day snapshot (in
+ * {@code day-snapshots.txt}), or, for a periodic or manual snapshot, once {@code raftCoveredUpTo(its position)}
+ * reaches keep (the archived day snapshot and log rebuild it). What is held is counted in
+ * {@link #heldBytes()} and logged once per day snapshot.
  */
 final class LogPurger implements Agent
 {
@@ -43,6 +50,11 @@ final class LogPurger implements Agent
     private final AeronArchive.Context archiveContext;
     private final ShardClusteredService service;
     private final long intervalNs;
+    private final File memberDir;
+    private final boolean requireArchived;
+    private final ArchiveLedger.Cache ledgerCache;
+    private long heldWarnedAt = Long.MIN_VALUE;
+    private volatile long heldBytes;
     private AeronArchive archive;
     private long seenDaySnapshots = -1;
     private long nextNs;
@@ -55,8 +67,11 @@ final class LogPurger implements Agent
 
     LogPurger(
         final int retainDays, final File memberDir, final AeronArchive.Context archiveContext,
-        final ShardClusteredService service, final long intervalNs)
+        final ShardClusteredService service, final long intervalNs, final boolean requireArchived)
     {
+        this.memberDir = memberDir;
+        this.requireArchived = requireArchived;
+        this.ledgerCache = requireArchived ? new ArchiveLedger.Cache(memberDir.toPath()) : null;
         this.retainDays = retainDays;
         this.clusterDir = new File(memberDir, "cluster");
         this.daySnapshotFile = new File(memberDir, DaySnapshots.FILE_NAME);
@@ -133,8 +148,10 @@ final class LogPurger implements Agent
             }
         }
         final List<Long> confirmed = new ArrayList<>();
+        final Set<Long> daySnapshots = new HashSet<>();
         for (final DaySnapshots.Entry d : DaySnapshots.read(daySnapshotFile))
         {
+            daySnapshots.add(d.snapshotPosition());
             final Set<Integer> services = snapshotServices.get(d.snapshotPosition());
             if (services != null && services.contains(ConsensusModule.Configuration.SERVICE_ID) && services.contains(0))
             {
@@ -144,7 +161,11 @@ final class LogPurger implements Agent
         confirmed.sort((a, b) -> Long.compare(b, a));
 
         final long keep = retainDays > 0 && confirmed.size() > retainDays ? confirmed.get(retainDays) : -1;
+        final ArchiveLedger ledger = ledgerCache != null && keep >= 0 ? ledgerCache.read() : null;
+        long held = 0;
+        final StringBuilder heldWhat = new StringBuilder();
         long start = Long.MAX_VALUE;
+        RuntimeException failure = null;
         final Set<Long> logRecordings = new HashSet<>();
         for (final RecordingLog.Entry e : entries)
         {
@@ -159,18 +180,46 @@ final class LogPurger implements Agent
                 if (keep > xStart)
                 {
                     final long end = x.stop == AeronArchive.NULL_POSITION ? archive.getRecordingPosition(e.recordingId) : x.stop;
-                    final long target = AeronArchive.segmentFileBasePosition(
-                        x.start, Math.min(keep, end), x.termLength, x.segmentLength);
-                    final long lowest = AeronArchive.segmentFileBasePosition(
-                        x.start, x.start, x.termLength, x.segmentLength) + x.segmentLength;
-                    if (target >= lowest)
+                    if (end > xStart)
                     {
-                        archive.purgeSegments(e.recordingId, target);
-                        bytesPurged += target - x.start;
-                        purges++;
-                        xStart = target;
-                        LOG.info("purged log recording {} below {} ({} bytes); keeping from the day snapshot at {} " +
-                            "({} day roll(s) back)", e.recordingId, target, target - x.start, keep, retainDays);
+                        final long lowest = AeronArchive.segmentFileBasePosition(
+                            x.start, x.start, x.termLength, x.segmentLength) + x.segmentLength;
+                        final long wanted = AeronArchive.segmentFileBasePosition(
+                            x.start, Math.min(keep, end), x.termLength, x.segmentLength);
+                        long target = wanted;
+                        if (ledger != null)
+                        {
+                            final long covered = ledger.raftCoveredUpTo(x.start);
+                            target = AeronArchive.segmentFileBasePosition(
+                                x.start, Math.min(Math.min(keep, end), Math.max(x.start, covered)), x.termLength, x.segmentLength);
+                            if (wanted >= lowest && target < wanted)
+                            {
+                                final long from = Math.max(target, x.start);
+                                held += wanted - from;
+                                heldWhat.append(" log recording ").append(e.recordingId).append(" [").append(from)
+                                    .append(", ").append(wanted).append(") (archived.log covers it up to ").append(covered)
+                                    .append(");");
+                            }
+                        }
+                        if (target >= lowest)
+                        {
+                            try
+                            {
+                                archive.purgeSegments(e.recordingId, target);
+                                bytesPurged += target - x.start;
+                                purges++;
+                                xStart = target;
+                                LOG.info("purged log recording {} below {} ({} bytes); keeping from the day snapshot at {} " +
+                                    "({} day roll(s) back)", e.recordingId, target, target - x.start, keep, retainDays);
+                            }
+                            catch (final RuntimeException ex)
+                            {
+                                if (failure == null)
+                                {
+                                    failure = ex;
+                                }
+                            }
+                        }
                     }
                 }
                 start = Math.min(start, xStart);
@@ -179,6 +228,7 @@ final class LogPurger implements Agent
         final long newStart = start == Long.MAX_VALUE ? -1 : start;
         if (keep < 0)
         {
+            heldBytes = 0;
             logStartPosition = newStart;
             keepPosition = keep;
             return;
@@ -188,19 +238,57 @@ final class LogPurger implements Agent
             if (e.type == RecordingLog.ENTRY_TYPE_SNAPSHOT && e.logPosition < keep)
             {
                 final Extent x = extent(e.recordingId, extents);
-                if (x != null)
+                final boolean daySnapshot = daySnapshots.contains(e.logPosition);
+                // a day snapshot needs its own `snapshot` line; a periodic or manual one only the log up to keep
+                if (x != null && ledger != null && (daySnapshot ? !ledger.snapshotArchived(e.logPosition)
+                    : ledger.raftCoveredUpTo(e.logPosition) < keep))
                 {
-                    archive.purgeRecording(e.recordingId);
-                    extents.put(e.recordingId, null);
-                    bytesPurged += Math.max(0, x.stop - x.start);
-                    purges++;
-                    LOG.info("purged snapshot recording {} (service {} at {})", e.recordingId, e.serviceId, e.logPosition);
+                    held += Math.max(0, x.stop - x.start);
+                    heldWhat.append(" snapshot recording ").append(e.recordingId).append(" (service ").append(e.serviceId)
+                        .append(" at ").append(e.logPosition).append(daySnapshot ? ", no snapshot line);"
+                            : ", not a day snapshot, raft log not archived up to " + keep + ");");
+                }
+                else if (x != null)
+                {
+                    try
+                    {
+                        archive.purgeRecording(e.recordingId);
+                        extents.put(e.recordingId, null);
+                        bytesPurged += Math.max(0, x.stop - x.start);
+                        purges++;
+                        LOG.info("purged snapshot recording {} (service {} at {})", e.recordingId, e.serviceId, e.logPosition);
+                    }
+                    catch (final RuntimeException ex)
+                    {
+                        if (failure == null)
+                        {
+                            failure = ex;
+                        }
+                    }
                 }
             }
         }
+        if (held > 0 && confirmed.get(0) != heldWarnedAt)
+        {
+            heldWarnedAt = confirmed.get(0);
+            LOG.warn("log purge held: {} bytes kept that retention would delete, not in {} " +
+                "(archiver behind or down; lmb.cluster.purge.requireArchived):{}",
+                held, new File(memberDir, ArchiveLedger.FILE_NAME), heldWhat);
+        }
         // published once the whole pass is done (tests and metrics see a finished purge)
+        heldBytes = held;
         logStartPosition = newStart;
         keepPosition = keep;
+        if (failure != null)
+        {
+            throw failure;
+        }
+    }
+
+    /** Bytes the last pass wanted to purge but the ledger does not cover (0 with the gate off). */
+    long heldBytes()
+    {
+        return heldBytes;
     }
 
     private record Extent(long start, long stop, int termLength, int segmentLength)

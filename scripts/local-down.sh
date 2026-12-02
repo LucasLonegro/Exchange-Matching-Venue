@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stops everything scripts/local-up.sh started, in reverse start order (replayers first, shard nodes
+# Stops everything scripts/local-up.sh started, in reverse start order (archiver and replayers first, shard nodes
 # last), with SIGTERM and a grace period, then SIGKILL. Also stops stray processes carrying this
 # data directory's tag (pid file lost) and removes the run's Aeron directories under /dev/shm.
 #

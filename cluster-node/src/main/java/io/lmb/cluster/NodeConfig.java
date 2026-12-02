@@ -77,6 +77,8 @@ public final class NodeConfig
 
     /** Event segment retention (closed segments only); see {@link EventRetention}. */
     public EventRetention eventRetention = EventRetention.NONE;
+    /** Event retention and the Raft log purge delete only what {@code archived.log} covers; see {@link ArchiveLedger}. */
+    public boolean purgeRequireArchived = true;
 
     /** Prometheus endpoint; false disables it. */
     public boolean metricsEnabled = true;
@@ -124,6 +126,7 @@ public final class NodeConfig
             TimeUnit.SECONDS.toMillis(t.getLong("lmb.events.retention.maxAgeSec", 0)),
             t.getInt("lmb.events.retention.days", 0),
             TimeUnit.SECONDS.toNanos(t.getLong("lmb.events.retention.intervalSec", 60)));
+        c.purgeRequireArchived = t.getBool("lmb.cluster.purge.requireArchived", true);
         c.metricsEnabled = t.getBool("lmb.cluster.metrics.enabled", true);
         return c;
     }

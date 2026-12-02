@@ -4,16 +4,22 @@
 # compressed calendar (lmb.controlplane.calendar.cycleSec), short event and Raft log retention
 # (lmb.events.retention.days=2, lmb.cluster.log.retainDays=1, 5 s passes; 64 KB log, event and snapshot terms and
 # archive segments, the segment being the largest of them: the light flow fills one a day, so the log purge can
-# pass a member) and a light, continuous order flow
+# pass a member), the purge gate on (lmb.cluster.purge.requireArchived=true: nothing is purged before the archiver
+# confirmed it), the archiver (lite: bucket directories under $LMB_DATA/s3, window empty, a round every 5 s), the
+# trade export (a pass every 5 s) and a light, continuous order flow
 # (io.lmb.tools.LoadGeneratorMain at a few orders/s, relaunched whenever it ends), then runs the scenarios:
 #
-#   normal      N days: the date advances one trading day per cycle, day snapshots, statements, no gaps
+#   normal      N days: the date advances one trading day per cycle, day snapshots, statements, no gaps, every
+#               closed day in the bucket (events, Raft log, day snapshot) and in every member's archived.log
 #   venue-down  everything down for 4 cycles: late roll straight to the calendar's date, skipped days counted
 #   cp-down     both control planes down across a close and the next open: late roll, no stale transition
 #   consumers   ledger, then post-trade, then market data down until their cursor is purged: gap recorded
 #   member      a follower down until its log ends before its peers' log start: re-seeded, catches up
 #   cold        everything down and up again (nothing wiped) mid-day, then at the day roll
-#   final       always: all alive, every member on the calendar's date, gaps = the ones caused, replayer clean
+#   archiver    the archiver down across two days and until a purge is held: held metrics > 0, nothing purged
+#               beyond the bucket; restarted: catches up oldest first, held back to 0, purges resume
+#   final       always: all alive, every member on the calendar's date, gaps = the ones caused, replayer clean,
+#               every closed day archived, everything purged is in the bucket, held 0, trade files = trade store
 #
 #   scripts/soak-test.sh                          everything (about 35 min with the defaults)
 #   scripts/soak-test.sh --only cp-down --days 2  one scenario (repeatable); 'final' always runs
@@ -24,7 +30,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DAYS=10; CYCLE=36; RATE=10; KEEP=0; ONLY=()
-ALL_SCENARIOS=(normal venue-down cp-down consumers member cold)
+ALL_SCENARIOS=(normal venue-down cp-down consumers member cold archiver)
 while [ $# -gt 0 ]; do
   case "$1" in
     --days) DAYS="$2"; shift ;;
@@ -52,11 +58,15 @@ UP_ARGS=(--shards 1 --members 3 --timeout 180
   --jvm controlplane:-Dlmb.controlplane.allowDefaultTokens=true
   --jvm node:-Dlmb.events.retention.days=2 --jvm node:-Dlmb.events.retention.intervalSec=5
   --jvm node:-Dlmb.cluster.log.retainDays=1 --jvm node:-Dlmb.cluster.log.purgeIntervalSec=5
+  --jvm node:-Dlmb.cluster.purge.requireArchived=true
+  --jvm archiver:-Dlmb.archiver.pollSec=5 --jvm archiver:-Dlmb.archiver.window=
+  --jvm posttrade:-Dlmb.posttrade.export.intervalMs=5000
   --jvm node:-Dlmb.cluster.log.behindCheckSec=10 --jvm node:-Dlmb.cluster.logTermLength=64k
   --jvm node:-Dlmb.archive.segmentLength=64k --jvm node:-Dlmb.events.termLength=64k
   --jvm node:-Dlmb.cluster.snapshotTermLength=64k)
 MEMBERS=(0 1 2); CP_PORTS=(9710 9711); GW_PORTS=(9300 9301); MD_PORTS=(9520 9521)
-PT_PORT=9810; LEDGER_PORT=9820; REPLAYER_PORT=9900
+PT_PORT=9810; LEDGER_PORT=9820; REPLAYER_PORT=9900; ARCH_PORT=9830
+WORM="$DATA/s3/lmb-worm"; EXPORTS="$DATA/s3/lmb-exports"
 T0=$SECONDS
 
 # ---- output and results -------------------------------------------------------------------------------------
@@ -90,7 +100,12 @@ leader() {  # prints the leader member id (lmb_cluster_role == 2)
 lm() { local l; l="$(leader)" || { echo NA; return; }; nm "$l" "$1"; }   # metric of the leader
 cp_port() { local p; for p in "${CP_PORTS[@]}"; do [ "$(m "$p" lmb_controlplane_is_leader)" = 1 ] && { echo "$p"; return 0; }; done; return 1; }
 cal_date() { local p; p="$(cp_port)" || { echo NA; return; }; m "$p" lmb_controlplane_calendar_trading_date; }
-shard_date() { lm lmb_cluster_trading_date; }
+shard_date() {  # also records every date seen in $REPORT/dates.txt (the closed days checked in the bucket)
+  local d; d="$(lm lmb_cluster_trading_date)"
+  [[ "$d" =~ ^[0-9]{8}$ ]] && [ "$d" != 0 ] && [ "$(tail -n 1 "$REPORT/dates.txt" 2>/dev/null)" != "$d" ] \
+    && echo "$d" >> "$REPORT/dates.txt"
+  echo "$d"
+}
 cp_sum() { local p s=0; for p in "${CP_PORTS[@]}"; do s=$((s + $(n0 "$(m "$p" "$1")"))); done; echo "$s"; }
 min_first_seq() {
   local i v min=""; for i in "${MEMBERS[@]}"; do v="$(nm "$i" lmb_cluster_first_event_seq)"; [ "$v" = NA ] && continue
@@ -134,7 +149,7 @@ gaps_only() {
 # ---- waiting ---------------------------------------------------------------------------------------------------
 wait_until() {  # wait_until <secs> <command...>
   local deadline=$((SECONDS + $1)); shift
-  while ! "$@"; do [ "$SECONDS" -ge "$deadline" ] && return 1; sleep 2; done
+  while ! "$@"; do [ "$SECONDS" -ge "$deadline" ] && return 1; sleep 2; shard_date > /dev/null; done   # records the dates seen
 }
 rolled() { local d; d="$(shard_date)"; [ "$d" != NA ] && [ "$d" != "$1" ]; }
 wait_roll() {  # waits for the next day roll of the shard, prints the new date (NA on timeout)
@@ -201,15 +216,123 @@ finish() {
   else say "data kept for inspection: $DATA (scripts/local-down.sh --wipe with LMB_LOCAL_DATA=$DATA)"; fi
 }
 
+# ---- S3 archive (lite: each bucket is a directory, each object <key> with a <key>.meta sidecar) --------------------
+member_dir() { echo "$DATA/cluster-node/shard-0-member-$1"; }
+MISSING=""
+day_archived() {  # day_archived <date> <members...>: the day's 3 kinds of objects, and a ledger line of each per member
+  local d="$1" i f; shift; MISSING=""
+  compgen -G "$WORM/events/shard-0/$d/*.events.gz" > /dev/null || MISSING="$MISSING $d:events"
+  compgen -G "$WORM/raftlog/shard-0/$d/*.raft.gz" > /dev/null || MISSING="$MISSING $d:raft"
+  compgen -G "$WORM/raftlog/shard-0/$d/snapshot-*.gz" > /dev/null || MISSING="$MISSING $d:snapshot"
+  for i in "$@"; do f="$(member_dir "$i")/archived.log"
+    grep -qE "^events [0-9]+ [0-9]+ events/shard-0/$d/" "$f" 2>/dev/null || MISSING="$MISSING $d:m$i:events-line"
+    grep -qE "^raft [0-9]+ [0-9]+ raftlog/shard-0/$d/" "$f" 2>/dev/null || MISSING="$MISSING $d:m$i:raft-line"
+    grep -qE "^snapshot [0-9]+ raftlog/shard-0/$d/snapshot-" "$f" 2>/dev/null || MISSING="$MISSING $d:m$i:snapshot-line"
+  done
+  [ -z "$MISSING" ]
+}
+days_archived() {  # days_archived "<dates>" <members...>
+  local d all="" dates="$1"; shift
+  for d in $dates; do day_archived "$d" "$@" || all="$all$MISSING"; done
+  MISSING="$all"; [ -z "$all" ]
+}
+archive_check() {  # archive_check <label> "<dates>" <members...>
+  local label="$1" dates="$2"; shift 2
+  if wait_until 90 days_archived "$dates" "$@"; then
+    check "$label" PASS "$(wc -w <<< "$dates") days (${dates# }): events, Raft log, day snapshot; ledger lines on $(printf 'm%s ' "$@")"
+  else check "$label" FAIL "missing after 90s:$MISSING"; fi
+}
+closed_dates() {  # every trading date the shard was seen on, but the current one
+  local cur; cur="$(shard_date)"; sort -u "$REPORT/dates.txt" 2>/dev/null | awk -v c="$cur" '$1 != c && $1 != 0' | tr '\n' ' '
+}
+bucket_cover() {  # events: last seq S with [1..S] in the bucket; raft: position P with [0, P) in the bucket
+  local ev=0 dir=raftlog suf=raft; [ "$1" = events ] && { ev=1; dir=events; suf=events; }
+  find "$WORM/$dir/shard-0" -name "*.$suf.gz" -printf '%f\n' 2>/dev/null | sed -E "s/\\.$suf\\.gz\$//; s/-/ /" | sort -n -k1,1 \
+    | awk -v ev="$ev" 'BEGIN { e = ev } $1 <= e && $2 + ev > e { e = $2 + ev } END { print e - ev }'
+}
+NOTHING_LOST=""
+nothing_lost() {  # every member's first event seq and log start are within what the bucket holds contiguously
+  local i f l ec rc bad=""
+  ec="$(bucket_cover events)"; rc="$(bucket_cover raft)"
+  for i in "${MEMBERS[@]}"; do
+    f="$(nm "$i" lmb_cluster_first_event_seq)"; l="$(nm "$i" lmb_cluster_log_start_position)"
+    [ "$f" = NA ] || [ "$f" -le $((ec + 1)) ] || bad="$bad m$i:first_event_seq=$f"
+    [ "$l" = NA ] || [ "$l" -le "$rc" ] || bad="$bad m$i:log_start=$l"
+  done
+  NOTHING_LOST="bucket events 1..$ec, Raft log [0, $rc); first seqs $(for i in "${MEMBERS[@]}"; do printf 'm%s=%s ' "$i" "$(nm "$i" lmb_cluster_first_event_seq)"; done)log starts $(for i in "${MEMBERS[@]}"; do printf 'm%s=%s ' "$i" "$(nm "$i" lmb_cluster_log_start_position)"; done)${bad:+ BEYOND:$bad}"
+  [ -z "$bad" ]
+}
+held() {  # held: "m0=segments/bytes ..."
+  local i; for i in "${MEMBERS[@]}"; do printf 'm%s=%s/%s ' "$i" "$(nm "$i" lmb_cluster_purge_held_segments)" "$(nm "$i" lmb_cluster_log_purge_held_bytes)"; done
+}
+held_zero() {
+  local i; for i in "${MEMBERS[@]}"; do
+    [ "$(nm "$i" lmb_cluster_purge_held_segments)" = 0 ] && [ "$(nm "$i" lmb_cluster_log_purge_held_bytes)" = 0 ] || return 1; done
+  [ "$(m $ARCH_PORT lmb_archiver_pending_units)" = 0 ]
+}
+held_some() {  # held_some <segments|bytes>
+  local i k=lmb_cluster_log_purge_held_bytes; [ "$1" = segments ] && k=lmb_cluster_purge_held_segments
+  for i in "${MEMBERS[@]}"; do [ "$(n0 "$(nm "$i" "$k")")" -gt 0 ] && return 0; done; return 1
+}
+archive_health() {  # archive_health <label>: caught up (held 0, pending 0), nothing purged beyond the bucket
+  if wait_until 90 held_zero; then check "$1: held 0, archiver caught up" PASS "held segments/bytes $(held)pending $(m $ARCH_PORT lmb_archiver_pending_units)"
+  else check "$1: held 0, archiver caught up" FAIL "after 90s: held segments/bytes $(held)pending $(m $ARCH_PORT lmb_archiver_pending_units)"; fi
+  if nothing_lost; then check "$1: purged only what is archived" PASS "$NOTHING_LOST"
+  else check "$1: purged only what is archived" FAIL "$NOTHING_LOST"; fi
+}
+min_log_start() {
+  local i v min=""; for i in "${MEMBERS[@]}"; do v="$(nm "$i" lmb_cluster_log_start_position)"; [ "$v" = NA ] && continue
+    { [ -z "$min" ] || [ "$v" -lt "$min" ]; } && min="$v"; done; echo "${min:-NA}"
+}
+log_start_past() { local l; l="$(min_log_start)"; [ "$l" != NA ] && [ "$l" -gt "$1" ]; }
+
+# Trade files: posttrade-0 is stopped for the H2 query (an embedded file database), then relaunched.
+JAVA=java; [ -x "$ROOT/.tools/jdk/bin/java" ] && JAVA="$ROOT/.tools/jdk/bin/java"
+h2_counts() {  # h2_counts <table>: "<date> <rows>" per trading date
+  local jar; jar="$(ls "$LMB_LIB"/h2-*.jar 2>/dev/null | head -n 1)"
+  "$JAVA" -cp "$jar" org.h2.tools.Shell -url "jdbc:h2:file:$DATA/posttrade/0/tradestore;MODE=PostgreSQL" -user sa -password "" \
+    -sql "SELECT trading_date, COUNT(*) FROM $1 GROUP BY trading_date ORDER BY trading_date" 2>&1 \
+    | sed -nE 's/^ *([0-9]{8}) *\| *([0-9]+) *$/\1 \2/p'
+}
+export_done() {  # pending 0 and the last exported date >= the last closed date
+  [ "$(m $PT_PORT lmb_posttrade_export_pending_days)" = 0 ] && [ "$(n0 "$(m $PT_PORT lmb_posttrade_export_last_date)")" -ge "$1" ]
+}
+gz_rows() { gunzip -c "$@" 2>/dev/null | awk 'FNR > 1 && !/^time_utc,/' | wc -l; }   # data rows of gzip CSV files with a header
+trade_files_check() {
+  local cur last trades fills d n f t fr ff bad="" ok=0 detail=""
+  cur="$(shard_date)"; last="$(closed_dates | tr ' ' '\n' | grep -E '^[0-9]{8}$' | sort -n | tail -n 1)"
+  wait_until 90 export_done "${last:-0}" \
+    || bad=" export pending_days=$(m $PT_PORT lmb_posttrade_export_pending_days) last_date=$(m $PT_PORT lmb_posttrade_export_last_date) (last closed $last)"
+  check "trade export caught up" "$([ -z "$bad" ] && echo PASS || echo FAIL)" "last exported $(m $PT_PORT lmb_posttrade_export_last_date), pending $(m $PT_PORT lmb_posttrade_export_pending_days), failures $(m $PT_PORT lmb_posttrade_export_failures), conflicts $(m $PT_PORT lmb_posttrade_export_conflicts)"
+  stop_one posttrade-0
+  trades="$(h2_counts pt_trade)"; fills="$(h2_counts pt_fill)"
+  restart_one posttrade-0 || check "posttrade-0 restarts after the query" FAIL "local-up.sh --restart failed"
+  [ -n "$trades" ] || { check "trade files = trade store" FAIL "no rows read from the H2 trade store (query failed?)"; return; }
+  bad=""
+  while read -r d n; do
+    [ "$d" -lt "$cur" ] || continue
+    t="$EXPORTS/trades/$d/tape.csv.gz"
+    if [ ! -f "$t" ]; then bad="$bad $d:no-tape"; continue; fi
+    fr="$(gz_rows "$t")"; [ "$fr" = "$n" ] || bad="$bad $d:tape=$fr,store=$n"
+    f="$(awk -v d="$d" '$1 == d { print $2 }' <<< "$fills")"
+    if compgen -G "$EXPORTS/trades/$d/firm-*.csv.gz" > /dev/null; then
+      ff="$(gz_rows "$EXPORTS"/trades/"$d"/firm-*.csv.gz)"; [ "$ff" = "${f:-0}" ] || bad="$bad $d:firm-rows=$ff,fills=${f:-0}"
+    else bad="$bad $d:no-firm-file"; fi
+    ok=$((ok + 1)); detail="$detail $d:$n"
+  done <<< "$trades"
+  if [ -z "$bad" ] && [ "$ok" -gt 0 ]; then check "trade files = trade store" PASS "$ok closed dates, tape rows = pt_trade rows, firm rows = pt_fill rows:$detail"
+  else check "trade files = trade store" FAIL "${bad:- no closed date with trades} (checked:$detail)"; fi
+}
+
 # ---- scenarios -------------------------------------------------------------------------------------------------
 sc_normal() {
-  local d prev bad="" dates="" i n snaps="" files0 files1
-  prev="$(wait_roll)"; snap
+  local d prev bad="" dates="" i n snaps="" files0 files1 closed
+  prev="$(wait_roll)"; snap; closed="$prev"
   files0="$(find "$DATA/ledger" -type f -path '*statements*' 2>/dev/null | wc -l)"
   for ((i = 1; i <= DAYS; i++)); do
     d="$(wait_roll)"; dates="$dates $d"
     [ "$d" = "$(next_weekday "$prev")" ] || bad="$bad $prev->$d"
-    prev="$d"
+    prev="$d"; [ "$i" -lt "$DAYS" ] && closed="$closed $d"
   done
   sleep 3
   if [ -z "$bad" ]; then check "one trading day per cycle" PASS "$DAYS rolls:$dates"
@@ -225,6 +348,8 @@ sc_normal() {
   else check "statements per day" FAIL "days closed +$n over $DAYS rolls, statement files $files0->$files1"; fi
   n="$(delta "$SNAP" "$(counters)" trades)"
   if [ "$n" -gt 0 ]; then check "trades" PASS "+$n"; else check "trades" FAIL "no trades over $DAYS days"; fi
+  archive_check "closed days archived" "$closed" "${MEMBERS[@]}"
+  archive_health normal
   gaps_only
   all_alive
 }
@@ -234,9 +359,13 @@ late_roll_checks() {  # late_roll_checks <date before the outage>
   expect "rolled to the calendar's date" "within $((CYCLE + 90))s" wait_until $((CYCLE + 90)) on_calendar
   d="$(shard_date)"; now="$(counters)"
   sk="$(delta "$SNAP" "$now" cp_skipped_trading_days)"; lr="$(delta "$SNAP" "$now" cp_late_day_rolls)"
+  # the late roll went to the trading day after the sk skipped ones; a normal roll may have followed before
+  # the date was read, so that day must be at or before the shard's date and the skipped days all weekdays
+  local t i=0; t="$(next_weekday "$before")"; while [ "$i" -lt "${sk:-0}" ]; do t="$(next_weekday "$t")"; i=$((i + 1)); done
   exp="$(weekdays_between "$before" "$d")"
-  if [ "$lr" -ge 1 ] && [ "$sk" = "$exp" ]; then check "late roll counted" PASS "$before -> $d: late_day_rolls +$lr, skipped +$sk"
-  else check "late roll counted" FAIL "$before -> $d: late_day_rolls +$lr, skipped +$sk (expected $exp)"; fi
+  if [ "$lr" -ge 1 ] && [ "$t" -le "$d" ] && [ "${sk:-0}" -le "$exp" ]; then
+    check "late roll counted" PASS "$before -> $t (now $d): late_day_rolls +$lr, skipped +$sk"
+  else check "late roll counted" FAIL "$before -> $d: late_day_rolls +$lr, skipped +$sk (at most $exp, rolled to $t)"; fi
 }
 
 sc_venue_down() {
@@ -307,7 +436,7 @@ sc_member() {
   for i in "${MEMBERS[@]}"; do [ "$i" != "$l" ] && { f="$i"; break; }; done
   d0="$(shard_date)"; t0="$(n0 "$(m $LEDGER_PORT lmb_ledger_trades)")"
   pos="$(n0 "$(m $REPLAYER_PORT lmb_replayer_applied_log_position)")"   # about where the member's log ends
-  stop_one "node-0-$f"; snap
+  stop_one "node-0-$f"; snap; ABSENT_MEMBER="$f"; ABSENT_FROM="$d0"
   wait_roll > /dev/null; wait_roll > /dev/null
   if [ "$pos" -gt 0 ] && wait_until $((6 * CYCLE)) log_start_above "$f" "$pos"; then
     behind=1; check "peers purged past the member's log" PASS "log start > $pos on both peers"
@@ -325,6 +454,8 @@ sc_member() {
   if member_back "$f" "$(n0 "$lseq")" && { [ "$behind" = 0 ] || [ "$rs" = 1 ] || [ "$tries" -ge 1 ]; }; then check "member re-seeds and catches up" PASS "reseeded=$(nm "$f" lmb_cluster_reseeded), relaunches=$tries, seq $(nm "$f" lmb_cluster_last_event_seq) >= $lseq"
   else check "member re-seeds and catches up" FAIL "alive=$(is_alive node-0-$f && echo y || echo n) reseeded=$(nm "$f" lmb_cluster_reseeded) seq $(nm "$f" lmb_cluster_last_event_seq) < $lseq after $tries relaunches"; fi
   expect "member on the shard's date" "member $(nm "$f" lmb_cluster_trading_date) shard $(shard_date)" test "$(nm "$f" lmb_cluster_trading_date)" = "$(shard_date)"
+  ABSENT_TO="$(shard_date)"
+  archive_health member
   gaps_only node_reseeded
   all_alive
 }
@@ -340,6 +471,38 @@ sc_cold() {   # a missed roll is rolled late; a market data checkpoint older tha
   gaps_only cp_late_day_rolls cp_skipped_trading_days md_checkpoints_discarded
   cold "at the day roll" $((CYCLE - 2)); trading_resumes
   gaps_only cp_late_day_rolls cp_skipped_trading_days md_checkpoints_discarded
+  all_alive
+}
+
+sc_archiver() {  # the archiver down across two days and until a purge is held, then back
+  local ec0 rc0 f0 l0 d0 dates="" d i order n p
+  wait_roll > /dev/null; d0="$(shard_date)"
+  p="$(closed_dates | tr ' ' '\n' | grep -E '^[0-9]{8}$' | sort -n | tail -n 1)"   # stop once all but the live day is in
+  wait_until 90 day_archived "$p" "${MEMBERS[@]}"; wait_until 30 compgen -G "$WORM/raftlog/shard-0/$d0/snapshot-*.gz" > /dev/null
+  wait_until 60 held_zero
+  ec0="$(bucket_cover events)"; rc0="$(bucket_cover raft)"
+  stop_one archiver-0; snap; : > "$REPORT/archiver.mark"; f0="$(min_first_seq)"; l0="$(min_log_start)"
+  say "archiver down on $d0: bucket events 1..$ec0, Raft log [0, $rc0)"
+  for i in 1 2; do d="$(wait_roll)"; dates="$dates $d"; done
+  wait_until $((3 * CYCLE)) held_some segments; wait_until 30 held_some bytes
+  if held_some segments && held_some bytes; then check "purges held" PASS "after $d0 ->$dates: held segments/bytes $(held)"
+  else check "purges held" FAIL "after $d0 ->$dates $(shard_date): held segments/bytes $(held)(both expected > 0)"; fi
+  n="$(find "$WORM" -newer "$REPORT/archiver.mark" -name '*.gz' | wc -l)"
+  if nothing_lost && [ "$(bucket_cover events)" = "$ec0" ] && [ "$n" = 0 ]; then check "nothing purged beyond the bucket" PASS "$NOTHING_LOST (unchanged while down)"
+  else check "nothing purged beyond the bucket" FAIL "$NOTHING_LOST; was events 1..$ec0, Raft log [0, $rc0); $n new objects"; fi
+  d="$(shard_date)"; dates="$d0$(closed_dates | tr ' ' '\n' | awk -v a="$d0" -v b="$d" '$1 > a && $1 < b' | tr '\n' ' ' | sed 's/^/ /')"
+  restart_one archiver-0 || { check "archiver restarts" FAIL "local-up.sh --restart failed"; return; }
+  archive_check "missed days archived" "$dates" "${MEMBERS[@]}"
+  order="$(find "$WORM" -newer "$REPORT/archiver.mark" -name '*.gz' -printf '%T@ %P\n' | sort -n | awk '{ split($2, p, "/"); print p[3] }' | uniq | tr '\n' ' ')"
+  if [ -n "$order" ] && [ "$(tr ' ' '\n' <<< "$order" | grep . | sort -c 2>&1)" = "" ]; then check "catch-up oldest first" PASS "upload order of the dates: $order"
+  else check "catch-up oldest first" FAIL "upload order of the dates: ${order:-nothing uploaded}"; fi
+  archive_health archiver
+  if wait_until 60 purged_past "$f0"; then
+    check "event purge resumes" PASS "min first seq $f0 -> $(min_first_seq) (bucket events 1..$(bucket_cover events))"
+  else check "event purge resumes" FAIL "min first seq $f0 -> $(min_first_seq) (bucket events 1..$(bucket_cover events), was 1..$ec0)"; fi
+  if wait_until 60 log_start_past "$l0"; then check "log purge resumes" PASS "min log start $l0 -> $(min_log_start)"
+  else check "log purge resumes" FAIL "min log start $l0 -> $(min_log_start)"; fi
+  gaps_only
   all_alive
 }
 
@@ -359,6 +522,18 @@ sc_final() {
     expect "replayer verification" "divergence=$(m $REPLAYER_PORT lmb_replayer_divergence) verified seq $(m $REPLAYER_PORT lmb_replayer_verified_event_seq) (leader $lseq)" \
       test "$(m $REPLAYER_PORT lmb_replayer_divergence)" = 0 -a "$(n0 "$(m $REPLAYER_PORT lmb_replayer_verified_event_seq)")" -ge "$lseq"
   fi
+  c="$(closed_dates)"
+  if [ -n "${ABSENT_MEMBER:-}" ]; then   # the re-seeded member holds nothing of the days it missed
+    archive_check "closed days archived" "$(tr ' ' '\n' <<< "$c" | awk -v a="$ABSENT_FROM" -v b="$ABSENT_TO" '$1 != "" && ($1 < a || $1 > b)' | tr '\n' ' ')" "${MEMBERS[@]}"
+    archive_check "closed days archived (member down)" "$(tr ' ' '\n' <<< "$c" | awk -v a="$ABSENT_FROM" -v b="$ABSENT_TO" '$1 != "" && $1 >= a && $1 <= b' | tr '\n' ' ')" \
+      $(for i in "${MEMBERS[@]}"; do [ "$i" != "$ABSENT_MEMBER" ] && echo "$i"; done)
+  else archive_check "closed days archived" "$c" "${MEMBERS[@]}"; fi
+  e="$(n0 "$(lm lmb_cluster_day_start_seq)")"
+  expect "bucket holds every closed day's events" "bucket events 1..$(bucket_cover events), latest day start $e" test "$(bucket_cover events)" -ge "$e"
+  archive_health final
+  expect "archiver: no store failure or conflict" "failures $(m $ARCH_PORT lmb_archiver_failures), conflicts $(m $ARCH_PORT lmb_archiver_conflicts), source changed $(m $ARCH_PORT lmb_archiver_source_changed), objects $(m $ARCH_PORT lmb_archiver_uploaded_objects) uploaded / $(m $ARCH_PORT lmb_archiver_already_present_objects) already present (since its last start)" \
+    test "$(m $ARCH_PORT lmb_archiver_failures)" = 0 -a "$(m $ARCH_PORT lmb_archiver_conflicts)" = 0
+  trade_files_check
   harvest; HARVESTED=1
   e="$(grep -cE '^[0-9:.]+ ERROR ' "$REPORT"/logs/*.log 2>/dev/null | awk -F: '$2 > 0' | sed "s|$REPORT/logs/||" | tr '\n' ' ')"
   s="$(grep -cE '^\s+at [A-Za-z_$][A-Za-z0-9_$.]*\(' "$REPORT"/logs/*.log 2>/dev/null | awk -F: '$2 > 0' | sed "s|$REPORT/logs/||" | tr '\n' ' ')"

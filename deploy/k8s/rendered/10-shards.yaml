@@ -198,6 +198,74 @@ spec:
               port: 20009
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20010"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-0-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20010
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -506,6 +574,74 @@ spec:
               port: 20109
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20110"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-1-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20110
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -814,6 +950,74 @@ spec:
               port: 20209
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20210"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-2-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20210
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -1122,6 +1326,74 @@ spec:
               port: 20309
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20310"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-3-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20310
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -1430,6 +1702,74 @@ spec:
               port: 20409
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20410"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-4-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20410
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -1738,6 +2078,74 @@ spec:
               port: 20509
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20510"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-5-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20510
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -2046,6 +2454,74 @@ spec:
               port: 20609
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20610"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-6-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20610
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -2354,6 +2830,74 @@ spec:
               port: 20709
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20710"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-7-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20710
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -2662,6 +3206,74 @@ spec:
               port: 20809
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20810"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-8-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20810
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -2970,6 +3582,74 @@ spec:
               port: 20909
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "20910"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-9-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 20910
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -3278,6 +3958,74 @@ spec:
               port: 21009
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21010"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-10-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21010
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -3586,6 +4334,74 @@ spec:
               port: 21109
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21110"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-11-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21110
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -3894,6 +4710,74 @@ spec:
               port: 21209
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21210"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-12-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21210
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -4202,6 +5086,74 @@ spec:
               port: 21309
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21310"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-13-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21310
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -4510,6 +5462,74 @@ spec:
               port: 21409
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21410"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-14-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21410
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
@@ -4818,6 +5838,74 @@ spec:
               port: 21509
             periodSeconds: 5
             failureThreshold: 3
+        - name: "archiver"
+          image: "registry.lmb.internal/lmb:0.1.0"
+          args:
+            - "archiver"
+          env:
+            - name: "LMB_POD_INDEX"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"
+            - name: "POD_NAME"
+              valueFrom:
+                fieldRef:
+                  fieldPath: "metadata.name"
+            - name: "LMB_HEAP"
+              value: "256m"
+            - name: "LMB_EXTERNAL_DRIVER"
+              value: "0"
+            - name: "LMB_INSTANCE_ID"
+              value: "0"
+            - name: "LMB_GC"
+              value: "g1"
+            - name: "LMB_ARCHIVER_METRICSPORT"
+              value: "21510"
+            - name: "LMB_S3_REGION"
+              value: "eu-west-3"
+            - name: "LMB_S3_ENDPOINT"
+              value: ""
+            - name: "LMB_S3_PATHSTYLE"
+              value: "false"
+            - name: "LMB_ARCHIVER_MEMBERDIRS"
+              value: "/var/lib/lmb/cluster-node/shard-15-member-$(LMB_POD_INDEX)"
+            - name: "LMB_S3_ACCESSKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-access-key"
+                  optional: true
+            - name: "LMB_S3_SECRETKEY"
+              valueFrom:
+                secretKeyRef:
+                  name: "lmb-secrets"
+                  key: "archiver-s3-secret-key"
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          ports:
+            - name: "archiver-metrics"
+              containerPort: 21510
+              protocol: "TCP"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          volumeMounts:
+            - name: "config"
+              mountPath: "/etc/lmb/topology.properties"
+              subPath: "topology.properties"
+            - name: "logs"
+              mountPath: "/var/log/lmb"
+            - name: "data"
+              mountPath: "/var/lib/lmb"
       volumes:
         - name: "config"
           configMap:
