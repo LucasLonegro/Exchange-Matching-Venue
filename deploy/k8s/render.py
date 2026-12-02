@@ -119,6 +119,8 @@ def topology(site, v):
               "lmb.gateway.tls.certChain=/etc/lmb/tls/tls.crt", "lmb.gateway.tls.privateKey=/etc/lmb/tls/tls.key",
               # Artio on loopback, the Envoy sidecar owns the FIX port with TLS
               "lmb.gateway.fix.bindHost=127.0.0.1", "lmb.gateway.fix.listenPort=9201"]
+    if v["marketdata"].get("tls"):
+        lines += ["lmb.md.tls.certChain=/etc/lmb/tls/tls.crt", "lmb.md.tls.privateKey=/etc/lmb/tls/tls.key"]
     lines += ["lmb.posttrade.dropCopyFixPort=9800", "lmb.posttrade.metricsPort=9810", "lmb.ledger.metricsPort=9820",
               "lmb.replayer.metricsPort=9900",
               "lmb.feedsim.instances=0"]
@@ -292,7 +294,7 @@ def archiver_sidecar(v, s, bp):
     env = {"LMB_INSTANCE_ID": "0", "LMB_GC": a.get("gc", "g1"), "LMB_ARCHIVER_METRICSPORT": str(port),
            "LMB_S3_REGION": a["s3Region"], "LMB_S3_ENDPOINT": a.get("s3Endpoint", ""),
            "LMB_S3_PATHSTYLE": "true" if a.get("s3PathStyle") else "false"}
-    c = lmb_container(v, "archiver", a, env, port, [("archiver-metrics", port, "TCP")],
+    c = lmb_container(v, "archiver", a, env, port, [("arch-metrics", port, "TCP")],
                       [{"name": "data", "mountPath": "/var/lib/lmb"}], external_driver=False, ready=False,
                       cluster_secret=False, rt_caps=False)
     c["env"].insert(0, {"name": "LMB_POD_INDEX", "valueFrom": {"fieldRef": {
@@ -469,6 +471,9 @@ def service_docs(site, v):
             extra_vols += [{"name": "tls", "secret": {"secretName": "lmb-gateway-tls", "defaultMode": 0o440}},
                            {"name": "fix-tls", "configMap": {"name": "lmb-fix-tls"}}]
             sidecars.append(fix_tls_sidecar(v))
+        if comp == "marketdata" and cfg.get("tls"):
+            c["volumeMounts"].append({"name": "tls", "mountPath": "/etc/lmb/tls", "readOnly": True})
+            extra_vols.append({"name": "tls", "secret": {"secretName": "lmb-gateway-tls", "defaultMode": 0o440}})
         if comp == "ledger":
             c["env"] += [{"name": k, "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": key}}}
                          for k, key in (("LMB_LEDGER_DB_URL", "ledger-db-url"), ("LMB_LEDGER_DB_USER", "ledger-db-user"),
@@ -588,19 +593,31 @@ def network_policies(v):
     cp_clients = ["posttrade"] + (["consolidator"] if v["consolidator"]["replicas"] > 0 else []) + ["gateway"]
     access_clients = ["posttrade", "gateway"]
 
+    def tcp_ports(ps):
+        return [{"protocol": "TCP", "port": p} for p in ps]
+
     def policy(name, comp, rules):
+        ing = []
+        for frm, ports in rules:
+            rule = {"ports": ports}
+            if frm:
+                rule["from"] = frm
+            ing.append(rule)
         return {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
                 "metadata": {"name": name, "namespace": ns},
                 "spec": {"podSelector": {"matchLabels": labels(comp)}, "policyTypes": ["Ingress"],
-                         "ingress": [{"from": frm, "ports": [{"protocol": "TCP", "port": p} for p in ports]} for frm, ports in rules]}}
+                         "ingress": ing}}
     return [
         policy("lmb-controlplane-ingress", "controlplane", [
-            (ops + [{"podSelector": {"matchLabels": labels("controlplane")}}], [9700]),
-            (nodes + [{"podSelector": {"matchLabels": labels(c)}} for c in cp_clients], [9700]),
-            ([mon], [9710])]),
+            (ops + [{"podSelector": {"matchLabels": labels("controlplane")}}], tcp_ports([9700])),
+            (nodes + [{"podSelector": {"matchLabels": labels(c)}} for c in cp_clients], tcp_ports([9700])),
+            # Ephemeral Aeron UDP reply/MDC streams from hostNetwork shard nodes carry Cilium's
+            # reserved `remote-node` identity, which k8s ipBlock/podSelector cannot match.
+            ([], [{"protocol": "UDP"}]),
+            ([mon], tcp_ports([9710]))]),
         policy("lmb-access-ingress", "access", [
-            (nodes + [{"podSelector": {"matchLabels": labels(c)}} for c in access_clients], [9760]),
-            ([mon], [9770])]),
+            (nodes + [{"podSelector": {"matchLabels": labels(c)}} for c in access_clients], tcp_ports([9760])),
+            ([mon], tcp_ports([9770]))]),
     ]
 
 
@@ -642,6 +659,12 @@ def outputs(profile):
     }
     if "dr" in site and "backup" in v:
         out["30-dr-backup.yaml"] = multi(dr_docs(site, v))
+    out["kustomization.yaml"] = header + "---\n" + to_yaml({
+        "apiVersion": "kustomize.config.k8s.io/v1beta1",
+        "kind": "Kustomization",
+        "metadata": {"name": f"lmb-rendered-{profile}"},
+        "resources": sorted(out.keys()),
+    }) + "\n"
     return out
 
 
@@ -689,6 +712,7 @@ def structural_checks(profile, site, v, files, lits=None):
     multi_zone = len(site["primary"]["zones"]) >= site["membersPerShard"]
     problems = []
     statefulsets = []
+    topo_props = {}
     keys_checked = 0
 
     for fname, text in files.items():
@@ -705,8 +729,9 @@ def structural_checks(profile, site, v, files, lits=None):
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    k, _, _ = line.partition("=")
+                    k, _, val = line.partition("=")
                     k = k.strip()
+                    topo_props[k] = val.strip()
                     keys_checked += 1
                     if k in seen_keys:
                         problems.append(f"{where}: duplicate key {k}")
@@ -750,8 +775,19 @@ def structural_checks(profile, site, v, files, lits=None):
                 ch = primary_env.get("LMB_CLIENT_HOST", {})
                 if ch.get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != "status.podIP":
                     problems.append(f"{where}: missing LMB_CLIENT_HOST from status.podIP")
+            if relaxed and ss_name == "lmb-marketdata":
+                vols = {vol["name"]: vol for vol in pod.get("volumes", [])}
+                mounts = {m["name"]: m for m in pod["containers"][0].get("volumeMounts", [])}
+                if vols.get("tls", {}).get("secret", {}).get("secretName") != "lmb-gateway-tls":
+                    problems.append(f"{where}: marketdata missing tls secret volume lmb-gateway-tls in relaxed profile")
+                if mounts.get("tls", {}).get("mountPath") != "/etc/lmb/tls":
+                    problems.append(f"{where}: marketdata missing /etc/lmb/tls volumeMount in relaxed profile")
             for c in pod["containers"] + pod.get("initContainers", []):
                 cname = c["name"]
+                for p in c.get("ports", []):
+                    pname = p.get("name", "")
+                    if len(pname) > 15:
+                        problems.append(f"{where}/{cname}: port name '{pname}' exceeds 15 characters")
                 env_map = {e["name"]: e.get("value") for e in c.get("env", [])}
                 for var in env_map:
                     if var.startswith("LMB_") and not NON_KEY_VARS.match(var):
@@ -767,6 +803,9 @@ def structural_checks(profile, site, v, files, lits=None):
                     elif c.get("image") == v["image"]:
                         if not env_map.get("LMB_JAVA_OPTS"):
                             problems.append(f"{where}/{cname}: missing LMB_JAVA_OPTS in relaxed profile")
+
+    if relaxed and v.get("marketdata", {}).get("replicas", 0) > 0 and not topo_props.get("lmb.md.tls.certChain"):
+        problems.append(f"{profile}: lmb.md.tls.certChain must be set in topology.properties in relaxed profile")
 
     budget = v.get("nodeBudget")
     if budget:

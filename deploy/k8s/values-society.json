@@ -52,7 +52,7 @@
     "fixTls": {"cpu": "100m", "cpuLimit": "500m", "memory": "128Mi"}
   },
   "marketdata": {
-    "replicas": 2, "hostNetwork": false,
+    "replicas": 2, "hostNetwork": false, "tls": true,
     "cpu": "200m", "cpuLimit": "1", "memory": "1Gi", "heap": "512m", "gc": "zgc",
     "driverCpu": "100m", "driverCpuLimit": "1", "driverMemory": "384Mi"
   },
@@ -103,8 +103,12 @@
     "lmb.events.retention.intervalSec": "300",
     "lmb.controlplane.calendar.zone": "Europe/Paris",
     "lmb.controlplane.calendar.weekdays": "MON,TUE,WED,THU,FRI",
+    "lmb.gateway.fix.deleteLogsOnStart": "true",
+    "lmb.posttrade.dropcopy.deleteLogsOnStart": "true",
     "lmb.posttrade.tradestore.enabled": "true",
     "lmb.posttrade.surveillance.enabled": "true",
-    "lmb.posttrade.surveillance.file": "/var/lib/lmb/posttrade/0/surveillance.jsonl"
+    "lmb.posttrade.surveillance.file": "/var/lib/lmb/posttrade/0/surveillance.jsonl",
+    "lmb.posttrade.surveillance.gzipDays": "2",
+    "lmb.posttrade.surveillance.keepDays": "60"
   }
 }

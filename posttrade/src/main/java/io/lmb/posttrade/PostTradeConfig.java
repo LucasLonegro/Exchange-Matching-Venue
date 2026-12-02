@@ -56,6 +56,8 @@ public final class PostTradeConfig
     public String surveillanceTopic = "lmb.surveillance";
     public Path surveillanceFile;
     public long surveillanceCheckpointIntervalMs = 1000;
+    public int surveillanceGzipDays = 0;
+    public int surveillanceKeepDays = 0;
 
     public static PostTradeConfig load(final Topology t, final int instance)
     {
@@ -104,6 +106,8 @@ public final class PostTradeConfig
             c.dataDir.resolve("surveillance.jsonl").toString()));
         c.surveillanceCheckpointIntervalMs = t.getLong("lmb.posttrade.surveillance.checkpointIntervalMs",
             c.surveillanceCheckpointIntervalMs);
+        c.surveillanceGzipDays = t.getInt("lmb.posttrade.surveillance.gzipDays", c.surveillanceGzipDays);
+        c.surveillanceKeepDays = t.getInt("lmb.posttrade.surveillance.keepDays", c.surveillanceKeepDays);
         return c;
     }
 }

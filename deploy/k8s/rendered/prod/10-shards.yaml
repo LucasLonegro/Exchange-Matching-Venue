@@ -249,7 +249,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20010
               protocol: "TCP"
           securityContext:
@@ -625,7 +625,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20110
               protocol: "TCP"
           securityContext:
@@ -1001,7 +1001,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20210
               protocol: "TCP"
           securityContext:
@@ -1377,7 +1377,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20310
               protocol: "TCP"
           securityContext:
@@ -1753,7 +1753,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20410
               protocol: "TCP"
           securityContext:
@@ -2129,7 +2129,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20510
               protocol: "TCP"
           securityContext:
@@ -2505,7 +2505,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20610
               protocol: "TCP"
           securityContext:
@@ -2881,7 +2881,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20710
               protocol: "TCP"
           securityContext:
@@ -3257,7 +3257,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20810
               protocol: "TCP"
           securityContext:
@@ -3633,7 +3633,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 20910
               protocol: "TCP"
           securityContext:
@@ -4009,7 +4009,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21010
               protocol: "TCP"
           securityContext:
@@ -4385,7 +4385,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21110
               protocol: "TCP"
           securityContext:
@@ -4761,7 +4761,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21210
               protocol: "TCP"
           securityContext:
@@ -5137,7 +5137,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21310
               protocol: "TCP"
           securityContext:
@@ -5513,7 +5513,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21410
               protocol: "TCP"
           securityContext:
@@ -5889,7 +5889,7 @@ spec:
               cpu: "1"
               memory: "1Gi"
           ports:
-            - name: "archiver-metrics"
+            - name: "arch-metrics"
               containerPort: 21510
               protocol: "TCP"
           securityContext:

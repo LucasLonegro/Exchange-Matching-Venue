@@ -22,7 +22,7 @@
     "env": {"LMB_CLUSTER_FILESYNCLEVEL": "1", "LMB_ARCHIVE_FILESYNCLEVEL": "1", "LMB_CLUSTER_IDLE": "noop", "LMB_DRIVER_THREADING": "DEDICATED"}
   },
   "gateway":      {"replicas": 4, "pool": "edge", "cpu": 6, "memory": "16Gi", "heap": "8g", "driverCpu": 2, "storage": "200Gi", "hostNetwork": true, "zone": "leader"},
-  "marketdata":   {"replicas": 2, "pool": "edge", "cpu": 6, "memory": "16Gi", "heap": "8g", "driverCpu": 2, "hostNetwork": true, "zone": "leader"},
+  "marketdata":   {"replicas": 2, "pool": "edge", "tls": false, "cpu": 6, "memory": "16Gi", "heap": "8g", "driverCpu": 2, "hostNetwork": true, "zone": "leader"},
   "consolidator": {"replicas": 2, "pool": "edge", "cpu": 4, "memory": "8Gi", "heap": "4g", "driverCpu": 2, "hostNetwork": true, "zone": "leader"},
   "controlplane": {"replicas": 2, "pool": "general", "cpu": 2, "memory": "4Gi", "heap": "2g", "hostNetwork": false, "zone": "spread"},
   "access":       {"replicas": 2, "pool": "general", "cpu": 1, "memory": "2Gi", "heap": "1g", "hostNetwork": false, "zone": "spread"},

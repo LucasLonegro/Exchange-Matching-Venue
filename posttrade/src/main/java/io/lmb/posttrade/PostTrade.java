@@ -92,7 +92,7 @@ public final class PostTrade implements AutoCloseable
             if (config.surveillanceEnabled)
             {
                 final SurveillanceOutput out = config.kafkaBootstrap == null || config.kafkaBootstrap.isBlank() ?
-                    new JsonLinesOutput(config.surveillanceFile) :
+                    new JsonLinesOutput(config.surveillanceFile, config.surveillanceGzipDays, config.surveillanceKeepDays) :
                     new KafkaOutput(config.kafkaBootstrap, config.surveillanceTopic,
                         config.dataDir.resolve("surveillance-kafka.ckpt"));
                 add(new SurveillanceSink(out, config.surveillanceCheckpointIntervalMs, metrics));

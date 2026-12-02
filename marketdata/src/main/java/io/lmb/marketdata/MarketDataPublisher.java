@@ -1,6 +1,9 @@
 package io.lmb.marketdata;
 
+import io.grpc.InsecureServerCredentials;
 import io.grpc.Server;
+import io.grpc.ServerCredentials;
+import io.grpc.TlsServerCredentials;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.lmb.api.VenueClients;
 import io.lmb.marketdata.grpc.MarketDataFanout;
@@ -11,6 +14,7 @@ import org.agrona.concurrent.BackoffIdleStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.concurrent.CountDownLatch;
@@ -81,7 +85,8 @@ public final class MarketDataPublisher implements AutoCloseable
         retransmit = new RetransmitServer(new InetSocketAddress(config.bindHost, config.retransmitPort), history,
             config.retransmitMaxPerRequest, config.retransmitMaxConnections, config.retransmitIdleTimeoutMs, metrics,
             engine::requestSnapshot);
-        grpc = NettyServerBuilder.forAddress(new InetSocketAddress(config.bindHost, config.grpcPort))
+        final ServerCredentials creds = serverCredentials(config);
+        grpc = NettyServerBuilder.forAddress(new InetSocketAddress(config.bindHost, config.grpcPort), creds)
             .addService(new MarketDataGrpcService(fanout, config.grpcMaxQueued, metrics))
             .build().start();
         if (config.metricsPort > 0)
@@ -206,5 +211,24 @@ public final class MarketDataPublisher implements AutoCloseable
         {
             metricsServer.close();
         }
+    }
+
+    private static ServerCredentials serverCredentials(final MdConfig cfg) throws IOException
+    {
+        if (cfg.tlsCertChain == null || cfg.tlsCertChain.isBlank())
+        {
+            return InsecureServerCredentials.create();
+        }
+        if (cfg.tlsPrivateKey == null || cfg.tlsPrivateKey.isBlank())
+        {
+            throw new IllegalArgumentException("lmb.md.tls.privateKey must be set when lmb.md.tls.certChain is set");
+        }
+        final TlsServerCredentials.Builder tls = TlsServerCredentials.newBuilder()
+            .keyManager(new File(cfg.tlsCertChain), new File(cfg.tlsPrivateKey));
+        if (cfg.tlsClientCa != null && !cfg.tlsClientCa.isBlank())
+        {
+            tls.trustManager(new File(cfg.tlsClientCa)).clientAuth(TlsServerCredentials.ClientAuth.REQUIRE);
+        }
+        return tls.build();
     }
 }

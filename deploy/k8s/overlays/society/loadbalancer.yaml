@@ -1,0 +1,62 @@
+# Public TLS-terminated Scaleway LoadBalancer Services for the society profile.
+#
+# Two Services with exact component selectors are used because gateway and marketdata pods carry
+# different `app.kubernetes.io/component` labels (a selector of `app.kubernetes.io/name: lmb` alone
+# would route public traffic to shards, controlplane, access, posttrade, and ledger pods).
+#
+# Plaintext Drop Copy (9800), TCP retransmission (9500), controlplane REST (9700), and access
+# (9750/9760) are intentionally NOT exposed here and remain strictly internal.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lmb-public-gateway
+  namespace: lmb
+  labels:
+    app.kubernetes.io/name: lmb
+    app.kubernetes.io/component: gateway
+  annotations:
+    service.beta.kubernetes.io/scw-loadbalancer-type: "LB-S"
+    service.beta.kubernetes.io/scw-loadbalancer-zone: "fr-par-1"
+    service.beta.kubernetes.io/scw-loadbalancer-timeout-client: "10m"
+    service.beta.kubernetes.io/scw-loadbalancer-timeout-server: "10m"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: lmb
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: grpc
+      port: 9100
+      targetPort: 9100
+      protocol: TCP
+    - name: fix
+      port: 9200
+      targetPort: 9200
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lmb-public-marketdata
+  namespace: lmb
+  labels:
+    app.kubernetes.io/name: lmb
+    app.kubernetes.io/component: marketdata
+  annotations:
+    service.beta.kubernetes.io/scw-loadbalancer-type: "LB-S"
+    service.beta.kubernetes.io/scw-loadbalancer-zone: "fr-par-1"
+    service.beta.kubernetes.io/scw-loadbalancer-timeout-client: "10m"
+    service.beta.kubernetes.io/scw-loadbalancer-timeout-server: "10m"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: lmb
+    app.kubernetes.io/component: marketdata
+  ports:
+    - name: grpc
+      port: 9510
+      targetPort: 9510
+      protocol: TCP

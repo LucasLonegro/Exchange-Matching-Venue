@@ -228,6 +228,31 @@ final class ArchiverUnitTest
         }
     }
 
+    @Test
+    void archiveVerifyCliSelectionAndEmptyHandling(@TempDir final Path dir)
+    {
+        final java.util.TreeSet<Long> snaps = new java.util.TreeSet<>(List.of(100L, 200L, 300L, 400L, 500L));
+        assertEquals(-1L, ArchiveVerifyMain.chooseStart(snaps, -1, -1));
+        assertEquals(-1L, ArchiveVerifyMain.chooseStart(snaps, -1, 4));
+        assertEquals(200L, ArchiveVerifyMain.chooseStart(snaps, -1, 3));
+        assertEquals(400L, ArchiveVerifyMain.chooseStart(snaps, -1, 1));
+        assertEquals(300L, ArchiveVerifyMain.chooseStart(snaps, 300L, -1));
+
+        System.setProperty("lmb.s3.localDir", dir.toString());
+        System.setProperty("lmb.data.dir", dir.resolve("data").toString());
+        try
+        {
+            assertEquals(0, ArchiveVerifyMain.run(new String[]{ "--shard", "0", "--bucket", "lmb-worm", "--allow-empty" }));
+            assertEquals(1, ArchiveVerifyMain.run(new String[]{ "--shard", "0", "--bucket", "lmb-worm" }));
+            assertEquals(1, ArchiveVerifyMain.run(new String[]{ "--from-snapshot", "100", "--recent-days", "2" }));
+        }
+        finally
+        {
+            System.clearProperty("lmb.s3.localDir");
+            System.clearProperty("lmb.data.dir");
+        }
+    }
+
     private static long tmpFiles(final Path dir)
     {
         try (Stream<Path> s = Files.list(dir))

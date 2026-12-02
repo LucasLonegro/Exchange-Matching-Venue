@@ -7,6 +7,7 @@ import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -16,7 +17,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.function.Supplier;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Local surveillance output: one JSON record per line, appended to the current day file
@@ -37,10 +44,15 @@ public final class JsonLinesOutput implements SurveillanceOutput
     private static final String SHARD = "{\"shard\":";
     private static final String SEQ = ",\"eventSeq\":";
     private static final String EXT = ".jsonl";
+    private static final String GZ = ".jsonl.gz";
     private static final String TMP = ".tmp";
+    private static final DateTimeFormatter YYYYMMDD = DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private final Path dir;
     private final String stem;
+    private final int gzipDays;
+    private final int keepDays;
+    private final Supplier<LocalDate> todaySupplier;
     private Path current;
     private int currentDate;
     private long[] lastSeen;
@@ -50,10 +62,24 @@ public final class JsonLinesOutput implements SurveillanceOutput
     /** {@code file} = {@code <dir>/<stem>.jsonl}; the day files are {@code <dir>/<stem>-<yyyymmdd>.jsonl}. */
     public JsonLinesOutput(final Path file)
     {
+        this(file, 0, 0, LocalDate::now);
+    }
+
+    /** Enables optional in-process gzip ({@code gzipDays > 0}) and deletion ({@code keepDays > 0}) of closed files. */
+    public JsonLinesOutput(final Path file, final int gzipDays, final int keepDays)
+    {
+        this(file, gzipDays, keepDays, LocalDate::now);
+    }
+
+    JsonLinesOutput(final Path file, final int gzipDays, final int keepDays, final Supplier<LocalDate> todaySupplier)
+    {
         final Path f = file.toAbsolutePath();
         final String name = f.getFileName().toString();
         this.dir = f.getParent();
         this.stem = name.endsWith(EXT) ? name.substring(0, name.length() - EXT.length()) : name;
+        this.gzipDays = gzipDays;
+        this.keepDays = keepDays;
+        this.todaySupplier = todaySupplier;
     }
 
     /** The day file of {@code tradingDate} for the configured {@code <stem>.jsonl}. */
@@ -80,9 +106,9 @@ public final class JsonLinesOutput implements SurveillanceOutput
             for (final Path p : ds)
             {
                 final String name = p.getFileName().toString();
-                if (name.endsWith(EXT + TMP))
+                if (name.endsWith(EXT + TMP) || name.endsWith(GZ + TMP))
                 {
-                    LOG.warn("surveillance: deleting {} (a day switch that did not complete)", p);
+                    LOG.warn("surveillance: deleting {} (incomplete operation)", p);
                     Files.delete(p);
                     continue;
                 }
@@ -108,6 +134,7 @@ public final class JsonLinesOutput implements SurveillanceOutput
         lastSeen = cursor.clone();
         fos = new FileOutputStream(current.toFile(), true);
         out = new BufferedOutputStream(fos, 1 << 16);
+        prune();
         return cursor;
     }
 
@@ -116,11 +143,11 @@ public final class JsonLinesOutput implements SurveillanceOutput
         return String.format("%s-%08d%s", stem, date, EXT);
     }
 
-    /** yyyymmdd of {@code <stem>-<yyyymmdd>.jsonl}, -1 for any other name. */
-    private int dateOf(final String name)
+    /** yyyymmdd of {@code <stem>-<yyyymmdd><suffix>}, -1 for any other name. */
+    private int dateOf(final String name, final String suffix)
     {
         final int start = stem.length() + 1;
-        if (name.length() != start + 8 + EXT.length() || !name.endsWith(EXT))
+        if (name.length() != start + 8 + suffix.length() || !name.startsWith(stem + "-") || !name.endsWith(suffix))
         {
             return -1;
         }
@@ -132,6 +159,11 @@ public final class JsonLinesOutput implements SurveillanceOutput
             }
         }
         return Integer.parseInt(name, start, start + 8, 10);
+    }
+
+    private int dateOf(final String name)
+    {
+        return dateOf(name, EXT);
     }
 
     private static void scan(final Path file, final long[] cursor) throws IOException
@@ -264,6 +296,99 @@ public final class JsonLinesOutput implements SurveillanceOutput
         LOG.info("surveillance: day {} starts file {} (cursors {})", date, next, Arrays.toString(lastSeen));
         current = next;
         currentDate = date;
+        prune();
+    }
+
+    private void prune()
+    {
+        if (gzipDays <= 0 && keepDays <= 0)
+        {
+            return;
+        }
+        final LocalDate today = todaySupplier.get();
+        if (gzipDays > 0)
+        {
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, stem + "-*" + EXT))
+            {
+                for (final Path p : ds)
+                {
+                    final String name = p.getFileName().toString();
+                    final int date = dateOf(name, EXT);
+                    if (date < 0 || date == currentDate || p.equals(current))
+                    {
+                        continue;
+                    }
+                    if (ageDays(date, today) > gzipDays)
+                    {
+                        gzipFile(p);
+                    }
+                }
+            }
+            catch (final IOException e)
+            {
+                LOG.warn("surveillance: prune gzip pass failed in {}", dir, e);
+            }
+        }
+        if (keepDays > 0)
+        {
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, stem + "-*" + GZ))
+            {
+                for (final Path p : ds)
+                {
+                    final int date = dateOf(p.getFileName().toString(), GZ);
+                    if (date >= 0 && ageDays(date, today) > keepDays)
+                    {
+                        Files.deleteIfExists(p);
+                        LOG.info("surveillance: deleted expired archive {}", p.getFileName());
+                    }
+                }
+            }
+            catch (final IOException e)
+            {
+                LOG.warn("surveillance: prune delete pass failed in {}", dir, e);
+            }
+        }
+    }
+
+    private void gzipFile(final Path src) throws IOException
+    {
+        final Path dst = src.resolveSibling(src.getFileName().toString() + ".gz");
+        final Path tmp = src.resolveSibling(src.getFileName().toString() + ".gz" + TMP);
+        try
+        {
+            try (InputStream in = Files.newInputStream(src);
+                 FileOutputStream gzFos = new FileOutputStream(tmp.toFile());
+                 GZIPOutputStream gz = new GZIPOutputStream(new BufferedOutputStream(gzFos, 1 << 16)))
+            {
+                in.transferTo(gz);
+                gz.finish();
+                gz.flush();
+                gzFos.getChannel().force(true);
+            }
+            Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            Files.deleteIfExists(src);
+            LOG.info("surveillance: compressed closed day file {}", dst.getFileName());
+        }
+        finally
+        {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static long ageDays(final int date, final LocalDate today)
+    {
+        if (date == 0)
+        {
+            return Long.MAX_VALUE;
+        }
+        try
+        {
+            return ChronoUnit.DAYS.between(LocalDate.parse(String.format("%08d", date), YYYYMMDD), today);
+        }
+        catch (final DateTimeParseException e)
+        {
+            return -1;
+        }
     }
 
     @Override

@@ -8,7 +8,7 @@
 Inputs: metric-names.env (the ONE place raw metric names live), slo-<profile>.env (thresholds) and a
 topology properties file (same defaults as io.lmb.common.Topology) for scrape targets.
 Outputs (generated/): recording-rules.yml (raw names appear only here), alerts-prod.yml,
-alerts-local.yml, grafana-dashboard.json, prometheus-prod.yml (static targets from
+alerts-local.yml, alerts-society.yml, grafana-dashboard.json, prometheus-prod.yml (static targets from
 deploy/prod/topology-prod.properties), prometheus-k8s.yml (Kubernetes service discovery).
 """
 import argparse
@@ -705,11 +705,11 @@ def k8s_scrape():
                 {"source_labels": ["__meta_kubernetes_pod_name"], "target_label": "pod"},
             ],
         }, {
-            # the S3 archiver sidecar of every member pod (deploy/k8s/render.py), on its container port archiver-metrics
+            # the S3 archiver sidecar of every member pod (deploy/k8s/render.py), on its container port arch-metrics
             "job_name": "lmb-archiver", "honor_labels": True,
             "kubernetes_sd_configs": [{"role": "pod", "namespaces": {"names": ["lmb"]}}],
             "relabel_configs": [
-                {"source_labels": ["__meta_kubernetes_pod_container_port_name"], "action": "keep", "regex": "archiver-metrics"},
+                {"source_labels": ["__meta_kubernetes_pod_container_port_name"], "action": "keep", "regex": "arch-metrics"},
                 {"source_labels": ["__meta_kubernetes_pod_name"], "target_label": "pod"},
             ],
         }],
@@ -726,7 +726,7 @@ def render_all():
         "grafana-dashboard.json": json.dumps(dashboard(recorded), indent=2) + "\n",
         "prometheus-k8s.yml": HEADER + to_yaml(k8s_scrape()) + "\n",
     }
-    for profile in ("prod", "local"):
+    for profile in ("prod", "local", "society"):
         slo = read_env(os.path.join(HERE, f"slo-{profile}.env"))
         out[f"alerts-{profile}.yml"] = HEADER + to_yaml(alerts(slo, recorded, profile)) + "\n"
     prod_topo = os.path.join(ROOT, "deploy", "prod", "topology-prod.properties")

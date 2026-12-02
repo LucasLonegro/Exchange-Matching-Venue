@@ -1742,7 +1742,10 @@ spec:
   policyTypes:
     - "Ingress"
   ingress:
-    - from:
+    - ports:
+        - protocol: "TCP"
+          port: 9700
+      from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: "lmb-ops"
@@ -1750,10 +1753,10 @@ spec:
             matchLabels:
               app.kubernetes.io/name: "lmb"
               app.kubernetes.io/component: "controlplane"
-      ports:
+    - ports:
         - protocol: "TCP"
           port: 9700
-    - from:
+      from:
         - ipBlock:
             cidr: "10.20.0.0/16"
         - podSelector:
@@ -1768,16 +1771,15 @@ spec:
             matchLabels:
               app.kubernetes.io/name: "lmb"
               app.kubernetes.io/component: "gateway"
-      ports:
+    - ports:
+        - protocol: "UDP"
+    - ports:
         - protocol: "TCP"
-          port: 9700
-    - from:
+          port: 9710
+      from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: "monitoring"
-      ports:
-        - protocol: "TCP"
-          port: 9710
 ---
 apiVersion: "networking.k8s.io/v1"
 kind: "NetworkPolicy"
@@ -1792,7 +1794,10 @@ spec:
   policyTypes:
     - "Ingress"
   ingress:
-    - from:
+    - ports:
+        - protocol: "TCP"
+          port: 9760
+      from:
         - ipBlock:
             cidr: "10.20.0.0/16"
         - podSelector:
@@ -1803,13 +1808,10 @@ spec:
             matchLabels:
               app.kubernetes.io/name: "lmb"
               app.kubernetes.io/component: "gateway"
-      ports:
+    - ports:
         - protocol: "TCP"
-          port: 9760
-    - from:
+          port: 9770
+      from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: "monitoring"
-      ports:
-        - protocol: "TCP"
-          port: 9770
