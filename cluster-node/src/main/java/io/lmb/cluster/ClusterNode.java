@@ -186,6 +186,10 @@ public final class ClusterNode implements AutoCloseable
             .errorHandler(errorHandler));
         store = new EventStore(aeron, localArchive.clone().aeron(aeron).ownsAeronClient(false), eventsDir.toPath(),
             config.eventsTermLength, config.eventIndexInterval, index, Idle.of(config.idleStrategy), config.eventRetention);
+        if (config.purgeRequireArchived)
+        {
+            store.requireArchived(memberDir.toPath());
+        }
         service = new ShardClusteredService(machine, store, index, config.memberId);
         service.daySnapshotFile(new File(memberDir, DaySnapshots.FILE_NAME));
 
@@ -212,7 +216,7 @@ public final class ClusterNode implements AutoCloseable
             agents.add(dayRollTrigger);
         }
         purger = new LogPurger(config.logRetainDays, memberDir, localArchive.clone().aeron(aeron).ownsAeronClient(false),
-            service, config.logPurgeIntervalNs);
+            service, config.logPurgeIntervalNs, config.purgeRequireArchived);
         agents.add(purger);
         final Agent agent = new CompositeAgent(agents);
         serverRunner = new AgentRunner(Idle.of(config.idleStrategy), errorHandler, null, agent);
@@ -433,6 +437,18 @@ public final class ClusterNode implements AutoCloseable
     public long logPurgeFailures()
     {
         return purger == null ? 0 : purger.purgeFailures();
+    }
+
+    /** Raft log and snapshot bytes the last purge pass wanted to delete but {@code archived.log} does not cover. */
+    public long logPurgeHeldBytes()
+    {
+        return purger == null ? 0 : purger.heldBytes();
+    }
+
+    /** Closed event segments retention selected but {@code archived.log} does not cover (last pass). */
+    public long purgeHeldSegments()
+    {
+        return service == null ? 0 : service.store().heldSegments();
     }
 
     /** Day-roll snapshot requests made by this member as leader since start. */

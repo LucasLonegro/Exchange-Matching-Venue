@@ -17,7 +17,8 @@ capacity planning, and how to test latency and correctness under failure. The co
    [rolling restart](#43-rolling-restart--release-of-a-shard), [failover](#44-leader-failover-and-leader-placement),
    [dead member](#45-replacing-a-dead-member), [halt](#46-halting-a-symbol-or-the-market),
    [cutover](#47-hot-symbol-cutover-moving-a-symbol-to-another-shard), [teams and keys](#48-teams-members-and-keys),
-   [calendar](#49-trading-calendar-yearly-holidays-and-missed-days), [after a lost day](#410-after-a-lost-day)
+   [calendar](#49-trading-calendar-yearly-holidays-and-missed-days), [after a lost day](#410-after-a-lost-day),
+   [S3 archive](#411-s3-archive), [trade files](#412-trade-files)
 5. [DR activation and the honest RPO](#5-dr-activation-and-the-honest-rpo)
 6. [Capacity planning](#6-capacity-planning)
 7. [Testing latency and correctness under failure](#7-testing-latency-and-correctness-under-failure)
@@ -52,6 +53,7 @@ detached, with its log in `data/local/logs/<name>.log` and pid in `data/local/pi
 | posttrade | `posttrade-0` | |
 | ledger | `ledger-0` | `LMB_READY ledger 0` (caught up with every shard) |
 | replayers | `replayer-<shard>` | |
+| archiver | `archiver-0` (closed days to bucket `lmb-worm`; nothing depends on it) | `LMB_READY archiver 0` |
 
 Each tier is started in parallel and must print its `LMB_READY` line within `--timeout` (120 s). If a
 process exits first or times out, `local-up.sh` prints the last 40 lines of its log, stops everything it
@@ -59,8 +61,8 @@ started and exits 1 (`--keep-on-failure` leaves the system up for inspection). S
 is not in the distribution yet are **skipped with a warning** (modules land at different times); a
 missing `ClusterNodeMain` is fatal.
 
-The default profile is 15 JVMs. Heaps are small (node 160 MB, control plane 128 MB, gateway, market data,
-post-trade, ledger and replayer 96 MB, consolidator, simulator and access 64 MB) and `deploy/local/common.env` caps
+The default profile is 16 JVMs. Heaps are small (node 160 MB, control plane 128 MB, gateway, market data,
+post-trade, ledger, replayer and archiver 96 MB, consolidator, simulator and access 64 MB) and `deploy/local/common.env` caps
 metaspace, code cache, direct memory and thread stacks, so the worst case is about 3 GB RSS and the
 typical figure is lower; the pre-flight check compares the estimate with `MemAvailable` and refuses to
 start above it (`--force` overrides). Aeron runs in SHARED threading with backoff idle strategies and
@@ -73,7 +75,7 @@ start above it (`--force` overrides). Aeron runs in SHARED threading with backof
 | Minimal (1 shard x 1 member, one of each, no post-trade or ledger; 7 JVMs) | `scripts/local-up.sh --minimal` |
 | One shard, otherwise default | `scripts/local-up.sh --shards 1` (symbols are spread over the shards) |
 | Failover drills (3 members tolerate one failure) | `scripts/local-up.sh --members 3` |
-| Without some services | `--no-posttrade --no-ledger --no-replayer --no-feedsim --skip marketdata` |
+| Without some services | `--no-posttrade --no-ledger --no-replayer --no-archiver --no-feedsim --skip marketdata` |
 | With PostgreSQL, Redpanda, ClickHouse, MinIO, Prometheus, Grafana, Envoy | `docker compose -f deploy/local/docker-compose.yml up -d` then `scripts/local-up.sh --full` |
 | See exactly what would run | `scripts/local-up.sh --dry-run` (prints the generated topology and every resolved command line) |
 | Relaunch one process | `scripts/local-up.sh --restart gateway-1` |
@@ -82,6 +84,25 @@ start above it (`--force` overrides). Aeron runs in SHARED threading with backof
 With 2 members per shard (the default) the shard replicates but tolerates **no** failure: losing either
 member loses the majority and the shard stops accepting commands until the member returns. That is the
 contract's local profile; use `--members 3` to see a real failover.
+
+**S3 archive locally** (4.11, 4.12). `archiver-0` uploads every closed trading day of every member found under
+`data/local/cluster-node` to bucket `lmb-worm` (window empty: always) and appends to the member's `archived.log`;
+post-trade writes the daily trade files to `lmb-exports` (`lmb.posttrade.export.enabled=true` in the generated
+topology). The members keep `lmb.cluster.purge.requireArchived=true`: retention deletes only what the archiver
+confirmed, so with `--no-archiver` nothing is purged (local retention is unset by default anyway).
+
+- Lite (default): no S3. `lmb.s3.localDir=$LMB_DATA/s3`, so the buckets are directories
+  `data/local/s3/lmb-worm/<key>` and `data/local/s3/lmb-exports/<key>`, each object with a `<key>.meta` sidecar
+  (sha, size, metadata). Plain files: no Object Lock; `--wipe` deletes them.
+- `--full`: MinIO of the compose file (127.0.0.1:9002, console http://127.0.0.1:9003, user `lmb-local` /
+  `lmb-local-secret`; `lmb.s3.*` in `deploy/local/full.env`). `minio-init` creates `lmb-worm` with Object Lock
+  GOVERNANCE 1 day (so `down -v` can still remove it) and `lmb-exports` without lock.
+- The image is `bitnamilegacy/minio:2024.10.13` (MinIO RELEASE.2024-10-13 packaged by Bitnami) for both `minio`
+  and `minio-init`: `minio/minio` and `minio/mc` can no longer be pulled anonymously (MinIO stopped publishing
+  community images in 2025). It is an **archived build: no updates, no security fixes**; acceptable on loopback
+  for a laptop, never for a hosted bucket. It has no curl (healthcheck `mc ready self`), keeps data in
+  `/bitnami/minio/data`, and starts a setup server before the real one, so `minio-init` retries (30 x 2 s).
+  `scripts/testing/s3-it.sh` (the objectstore IT) uses the same image (`MINIO_IMAGE` overrides it).
 
 ### 1.3 Configuration of local processes
 
@@ -101,7 +122,7 @@ To add configuration the scripts do not know about, without editing them (later 
 
 1. `deploy/local/common.env` (all processes), 2. `deploy/local/full.env` (only with `--full`),
 3. `deploy/local/<service>.env` (`node`, `gateway`, `marketdata`, `consolidator`, `feedsim`,
-`controlplane`, `posttrade`, `ledger`, `replayer`), 4. `deploy/local/<name>.env` (`node-0-1.env`, `gateway-1.env`),
+`controlplane`, `posttrade`, `ledger`, `replayer`, `archiver`), 4. `deploy/local/<name>.env` (`node-0-1.env`, `gateway-1.env`),
 5. command line: `--env gateway:LMB_GATEWAY_THROTTLE_RATEPERSEC=5000`, `--jvm node-0-0:-Dlmb.cluster.idle=noop`,
 `--heap node=256m`.
 
@@ -121,6 +142,7 @@ tomorrow already works. `LMB_HEAP`, `LMB_JAVA_OPTS` (append: `LMB_JAVA_OPTS="$LM
 | Access operators' REST / directory / metrics | 9750+i (loopback) / 9760+i / 9770+i (`Authorization: Bearer lmb-local-admin`; directory token `lmb-local-access`) |
 | Post-trade drop copy FIX / metrics | 9800 / 9810 |
 | Ledger metrics | 9820 |
+| Archiver metrics | 9830+i; objects in `data/local/s3/` (lite) or MinIO (`--full`) |
 | Replayer metrics | 9900 + shard (local workaround, see section 10) |
 | Node ports (UDP, Aeron) | 20000 + 1000*shard + 100*member + offset; metrics on offset 9 |
 | With the compose profile | Prometheus :9090, Grafana :3000, Envoy REST :8080 (admin :15000), PostgreSQL :5432, Redpanda :19092, ClickHouse :8123, MinIO :9002 (console :9003) |
@@ -134,7 +156,9 @@ tomorrow already works. `LMB_HEAP`, `LMB_JAVA_OPTS` (append: `LMB_JAVA_OPTS="$LM
 - *"could not determine the leader"*: the nodes printed `LMB_READY` but neither `lmb_cluster_role` on the
   metrics port nor `ClusterTool list-members` answered. Check `metric-names.env`, or set
   `LMB_CLUSTER_DIR_TEMPLATE='{data}/cluster-node/shard-{shard}-member-{member}/cluster'`.
-- *Clean slate*: `scripts/local-down.sh --wipe` (Raft logs, archives, H2 database, logs).
+- *Event or Raft log disk keeps growing*: retention waits for the archiver (`lmb_cluster_purge_held_segments`,
+  `lmb_cluster_log_purge_held_bytes`); is `archiver-0` running (not `--no-archiver`)? See 4.11.
+- *Clean slate*: `scripts/local-down.sh --wipe` (Raft logs, archives, H2 database, lite S3 objects, logs).
 
 ---
 
@@ -261,7 +285,8 @@ units and executables exist, scripts parse).
 
 **Shape.** 1 shard x 3 members as separate processes (`lmb@node-0-{0,1,2}`, base ports 20000/20100/20200), plus
 `access-0`, `controlplane-0`, `gateway-0`, `marketdata-0`, `ledger-0`, `posttrade-0`; each with its own Aeron C driver
-(`lmb-aeronmd@`, SHARED thread, backoff idle, 1 MB sparse terms, MTU 1408). A member crash or a rolling restart of
+(`lmb-aeronmd@`, SHARED thread, backoff idle, 1 MB sparse terms, MTU 1408). Plus `lmb-archiver.service`
+(`archiver-0`, no Aeron driver: it reads the members' files) uploading closed days to an S3 bucket off the VM. A member crash or a rolling restart of
 the members keeps a quorum. Members sync the archive and the log (`fileSyncLevel=1`: all three die together with the
 VM). Spreading the members over three VMs is a topology change: `lmb.shard.0.member.M.host` and `LMB_CLIENT_HOST`
 per VM. Public: 9100 (gRPC TLS), 9200 (FIX TLS, `lmb-fix-tls.service` -> Artio on 127.0.0.1:9201), 9510 (market
@@ -274,12 +299,13 @@ data gRPC), 9800 (drop copy); everything else loopback or firewalled.
 | marketdata-0 | 512m | ZGC |
 | controlplane-0, ledger-0 | 512m each | G1 |
 | posttrade-0 | 768m | G1 |
-| access-0 | 256m | G1 |
-| **sum** | **6.5 GB** + 9 x ~0.35 GB non-heap + Aeron < 0.5 GB + Postgres ~2 GB + OS = ~13.7 GB | |
+| access-0, archiver-0 | 256m each | G1 |
+| **sum** | **6.75 GB** + 10 x ~0.35 GB non-heap + Aeron < 0.5 GB + Postgres ~2 GB + OS = ~14.25 GB | |
 
 **Start order** (drop-ins `systemd/lmb@<instance>.service.d/hosted.conf`; each "after" waits for `LMB_READY` via
 `lmb-wait-ready`): each driver before its process; the three members and `access-0` (after Postgres) in parallel;
-then `controlplane-0`; then `gateway-0`, `marketdata-0`, `ledger-0`, `posttrade-0`. `Restart=on-failure` everywhere
+then `controlplane-0`; then `gateway-0`, `marketdata-0`, `ledger-0`, `posttrade-0`; `lmb-archiver.service` after the
+three members (`lmb-archiver.service.d/hosted.conf`). `Restart=on-failure` everywhere
 (the log-behind watchdog's exit 3 relies on it). Members keep the bare-metal limit (3 restarts in 10 min); the other
 services restart forever (10 s). `lmb-hosted-revive.timer` (06:00 Paris) logs and resets failed `lmb@`/`lmb-aeronmd@`
 units and starts `lmb.target` again, so a member that gave up overnight is back before pre-open.
@@ -291,27 +317,55 @@ units and starts `lmb.target` again, so a member that gave up overnight is back 
 2. `deploy/hosted/install.sh` (root; `--dry-run` prints): user `lmb`, `/var/lib/lmb`, `/var/log/lmb`, `/etc/lmb/*`,
    `/var/backups/lmb`, reused units `lmb@.service`, `lmb-aeronmd@.service`, `lmb.target`, `lmb-fix-tls.service` (no
    PTP or pinning units: `lmb.target`'s `Wants=` on them is a no-op), drop-ins, timers, journald and logrotate config;
-   enables the 9 instances, `lmb.target` and the timers.
-3. Secrets per `etc/secrets.env.example` (`/etc/lmb/<service>.env` root:lmb 0640, operator hashes, `calendar.token`,
-   TLS pair); then `systemctl start lmb.target`; load holidays (4.9).
+   `lmb-archiver.service` (shared with bare metal), `/etc/lmb/s3.env` (only when missing: it is edited on the VM);
+   enables the 9 instances, the archiver, `lmb.target` and the timers. It warns when the S3 endpoint is unset or
+   local, or an S3 secret is missing.
+3. S3, off this VM (below): buckets `lmb-worm` (Object Lock) and `lmb-exports`, endpoint and region in
+   `/etc/lmb/s3.env`, one key per service.
+4. Secrets per `etc/secrets.env.example` (`/etc/lmb/<service>.env` root:lmb 0640, operator hashes, `calendar.token`,
+   TLS pair, S3 keys in `archiver.env` and `posttrade.env`); then `systemctl start lmb.target`; load holidays (4.9).
 
-**Disk growth for months.**
+**Disk growth for months.** Both cluster purges wait for the bucket (`lmb.cluster.purge.requireArchived=true`,
+`check.py` fails otherwise): a member deletes a log range, snapshot or event segment only once the archiver has
+confirmed it in `lmb-worm` (a line in the member's `archived.log`). If the archiver stops, they stop and the disk
+grows (`lmb_cluster_purge_held_segments`, `lmb_cluster_log_purge_held_bytes`; 4.11).
 
 | Grows | Bound | Key / unit |
 |---|---|---|
-| Raft log + snapshots (`/var/lib/lmb/cluster-node/shard-0-member-M`) | log from the day snapshot 3 rolls back; older snapshots deleted; whole 16 MB segments | `lmb.cluster.log.retainDays=3`, `lmb.archive.segmentLength=16m` |
-| Event stream recordings (per member) | closed day segments of the last 10 trading days | `lmb.events.retention.days=10` |
+| Raft log + snapshots (`/var/lib/lmb/cluster-node/shard-0-member-M`) | log from the day snapshot 3 rolls back; older snapshots deleted; whole 16 MB segments; only what `lmb-worm` holds | `lmb.cluster.log.retainDays=3`, `lmb.archive.segmentLength=16m`, `requireArchived` |
+| Event stream recordings (per member) | closed day segments of the last 10 trading days; older ones only once archived | `lmb.events.retention.days=10`, `requireArchived` |
+| `archived.log` (per member) | one short line per object, never pruned (kB per year) | archiver |
+| Archiver work files (`/var/lib/lmb/archiver/tmp`) | one object being built (a day, gzip); deleted after each unit and at start | `lmb.archiver.tmpDir` |
+| Bucket `lmb-worm` (off the VM) | unbounded on our side; each object locked for the bucket's default retention | Object Lock default retention; a lifecycle rule after it, if wanted |
+| Bucket `lmb-exports` (off the VM) | unbounded, a few kB per firm per day | none (the trade store never deletes files) |
 | Gateway Artio (`gateway-0/fix/{archive,logs}`) | nothing in Artio or the gateway prunes it: one trading day | `lmb-hosted-fix-reset.timer` (19:45 Paris Mon-Fri) |
 | Drop copy Artio (`posttrade/0/dropcopy/{archive,logs}`) | same; `dropcopy.ckpt` (cursors) kept | same timer |
 | Drop copy cursors | clients offline > 30 days dropped | `lmb.posttrade.dropcopy.cursorRetentionDays=30` |
 | Surveillance day files (`posttrade/0/surveillance-<date>.jsonl`) | gzip after 2 days, delete after 60 (never the open file) | `lmb-hosted-prune.timer` (`LMB_PRUNE_GZIP_DAYS`, `_KEEP_DAYS`) |
 | Ledger statements (`ledger/0/statements/<date>/`) | unbounded, a few kB per firm per day | none (kept for the students) |
-| Postgres (trade store, ledger rows) | unbounded, small (one row per trade / firm-symbol-day) | none; control plane command log `commandRetentionMs` (24 h) |
+| Postgres trade store (`pt_trade`, `pt_fill`) | unbounded: retention 30 days is reported, not applied (purge off; 4.12) | `lmb.posttrade.tradestore.retentionDays=30`, `purgeEnabled=false` |
+| Postgres (ledger rows, other tables) | unbounded, small (one row per firm-symbol-day) | none; control plane command log `commandRetentionMs` (24 h) |
 | Backups (`/var/backups/lmb`) | newest 14 dumps | `LMB_BACKUP_KEEP` in `lmb-hosted-pgdump.service` |
 | Process logs (journal) | 2 GB, 30 days | `/etc/systemd/journald.conf.d/lmb.conf` |
 | GC logs (`/var/log/lmb/<name>-gc.log*`) | 5 x 20 MB per JVM | `LMB_GC_LOG_FILES`, `LMB_GC_LOG_SIZE` (`lmb-service`) |
 | `fix-tls.log` | 14 days, 100 MB each | `/etc/logrotate.d/lmb` |
 | Aeron dirs (`/dev/shm/aeron-*`) | deleted at driver start and stop | `lmb-aeronmd@.service` |
+
+**S3 archive** (4.11, 4.12; `docs/modules/archiver.md`, `objectstore.md`). The bucket is the system of record for
+past days, so **the endpoint must be off this VM** (another provider or region is fine; never 127.0.0.1, localhost
+or a MinIO on this VM: the VM's loss would take the archive with it). `install.sh` and `check.py` warn otherwise.
+
+| What | Where |
+|---|---|
+| Unit | `lmb-archiver.service` (`lmb-service archiver-0`; restarts forever, `Nice=10`, idle IO class; stop waits 30 s for an upload in flight) |
+| Upload window | `lmb.archiver.window=19:30-06:30`, `lmb.archiver.zone=Europe/Paris`: after the 19:00 roll, before the 07:00 pre-open; a missed night is caught up the next one |
+| Members read | every `/var/lib/lmb/cluster-node/shard-*-member-*` present when the archiver starts (`lmb.archiver.memberDirs` empty) |
+| Endpoint, region, path style | `/etc/lmb/s3.env` (`LMB_S3_ENDPOINT`, `LMB_S3_REGION`, `LMB_S3_PATHSTYLE`; shipped: AWS Paris `https://s3.eu-west-3.amazonaws.com`, `eu-west-3`, false), sourced for archiver and post-trade only |
+| Credentials | `/etc/lmb/archiver.env`: `LMB_S3_ACCESSKEY`/`LMB_S3_SECRETKEY`, `lmb-worm` PutObject, GetObject, ListBucket, GetObjectRetention (no DeleteObject, no BypassGovernanceRetention). `/etc/lmb/posttrade.env`: its own key, `lmb-exports` PutObject, GetObject, ListBucket |
+| Buckets (create first) | `lmb-worm` with Object Lock and a default retention (e.g. GOVERNANCE 30 days; COMPLIANCE once the retention is decided: then not even the root account can delete); `lmb-exports` without lock |
+| Purge gate | `lmb.cluster.purge.requireArchived=true` (stated in the topology; `check.py` fails otherwise) |
+| Trade files | `lmb.posttrade.export.enabled=true`, bucket `lmb-exports`; `retentionDays=30`, `purgeEnabled=false` (rows kept; 4.12) |
+| Metrics | archiver 127.0.0.1:9830 (`lmb_archiver_*`); post-trade 9810 (`lmb_posttrade_export_*`) |
 
 **FIX sequence numbers restart every trading day** (the nightly reset): FIX clients log on with ResetSeqNumFlag(141)=Y
 or 1. gRPC sessions and drop copy cursors are unaffected beyond a reconnect. Disable the timer for `cycleSec` soaks.
@@ -327,9 +381,10 @@ changes after the dump (reference data, calendar overrides, teams) are lost. Cop
 `lmb-calendar holidays --year <next>` each December (4.9); `lmb-hosted-calendar-check.timer` fails the unit every
 day in December (`systemctl --failed`, journal error) until next year has overrides.
 
-**Not covered.** The VM is a single point of failure (members, Postgres, the disk): no DR, no off-host backup copy, no
-ClusterBackup, replayer or consolidator; recovery from a lost VM = new VM + last dump + empty cluster. No monitoring
-stack (metrics ports are on loopback; scrape them with your own Prometheus). Not run on a real VM yet (only
+**Not covered.** The VM is a single point of failure (members, Postgres, the disk): no DR, no off-host copy of the
+dumps, no ClusterBackup, replayer or consolidator; recovery from a lost VM = new VM + last dump + empty cluster. The
+closed days in `lmb-worm` survive it, but nothing restores a cluster or a consumer from them yet (section 10).
+No monitoring stack (metrics ports are on loopback; scrape them with your own Prometheus). Not run on a real VM yet (only
 `check.py` and the prune script were exercised).
 
 ---
@@ -401,7 +456,7 @@ cp() { curl -fsS -H "X-LMB-Admin-Token: $(cat ~/.lmb/controlplane-token)" "$@"; 
 
 1. The scheduler runs the closing auction and moves symbols to CLOSED (resting orders expire,
    `END_OF_DAY`).
-2. Wait for post-trade sink lag 0 on every sink and shard (drop copy, Kafka, WORM, ClickHouse). After the
+2. Wait for post-trade sink lag 0 on every sink and shard (trade store, drop copy, surveillance). After the
    DayRollover below, the ledger writes the day's statements once every shard has rolled
    (`ledger_statement_day`, `<statementsDir>/<yyyymmdd>/`). A shard that is down or behind holds them back:
    `lmb_ledger_statement_dates_waiting{shard}` > 0, log `statements for trading date D wait on shard(s) N`
@@ -426,9 +481,11 @@ cp() { curl -fsS -H "X-LMB-Admin-Token: $(cat ~/.lmb/controlplane-token)" "$@"; 
    events; tell the firms.
 6. Replayers finish the day with zero divergence. Each member then purges by itself the Raft log and event
    segments older than the retained days (`lmb.cluster.log.retainDays`, `lmb.events.retention.days`;
-   `lmb_cluster_log_start_position` moves forward, `lmb_cluster_log_purge_failures` unchanged). Set those keys
-   only once the overnight upload of the day's log segments is in place (object lock retention set); until then
-   keep them 0 and purge by hand after the upload.
+   `lmb_cluster_log_start_position` moves forward, `lmb_cluster_log_purge_failures` unchanged), but only what the
+   archiver has confirmed in bucket `lmb-worm` (`lmb.cluster.purge.requireArchived=true`, the default): the day
+   just closed is uploaded overnight inside `lmb.archiver.window` and purged at a later pass. Held work:
+   `lmb_cluster_purge_held_segments`, `lmb_cluster_log_purge_held_bytes` (4.11). Never purge by hand.
+   A few minutes after the last shard's roll, post-trade exports the day's trade files (4.12).
 7. Maintenance (OS, JVM, releases) happens after this point, one member at a time (4.3).
 
 ### 4.3 Rolling restart / release of a shard
@@ -632,7 +689,12 @@ hand; every component comes back at the next trading day by itself:
   (`lmb_cluster_reseeded` = 1); a running one exits with status 3 and systemd restarts it.
 - **Consumers**: a purged cursor reopens at the earliest retained event (control plane, ledger, post-trade sinks,
   drop copy catch-up) or at the day start (gateway, market data), records the gap and goes on. Purged events are
-  not backfilled; they exist only in the archived log segments (overnight upload).
+  not backfilled. A member purges only ranges the archiver confirmed (`requireArchived=true`), so every purged
+  event is in bucket `lmb-worm`, key `events/shard-<S>/<yyyymmdd>/<firstSeq>-<lastSeq>.events.gz` (`<yyyymmdd>` =
+  the trading day; normally one object per shard and day, covering `[D_prev+1 .. D]`). The Raft log of that day goes
+  under `raftlog/shard-<S>/<yyyymmdd>/` (archiver stage in progress: until it lands the Raft log is held, never
+  purged). Fetch a day with 4.11 ("Reading a day"); no consumer reads the bucket back
+  (section 10). With the gate off (`requireArchived=false`: tests, the soak) purged events exist nowhere.
 
 | Alert (severity) | Means | Check | Do |
 |---|---|---|---|
@@ -649,6 +711,130 @@ hand; every component comes back at the next trading day by itself:
 | `LmbMarketDataShardWaitingForRoll` (warning) | the publisher found a shard's day start unreadable; its symbols are silent | publisher WARN `no longer retained` | nothing; the shard's next roll restores them |
 | `LmbMarketDataCheckpointDiscarded` (info) | a publisher checkpoint was older than the day or ahead of the stream | publisher log | nothing (that shard is read from its day start) |
 | `LmbLedgerStatementsLate` (warning) | statements wait on a shard | `lmb_ledger_statement_dates_waiting{shard}` | bring the shard back (4.2 step 2) |
+
+### 4.11 S3 archive
+
+Each night every member's closed trading days go to the write-once bucket `lmb-worm` (Object Lock), which is the
+system of record for past days; nothing local is purged before it is there (`docs/modules/archiver.md`,
+`objectstore.md`, `cluster.md` 5.4 and 7).
+
+**Who.** One archiver per host that runs members (`lmb-archiver.service` hosted and bare metal, a sidecar per
+member pod on Kubernetes, `archiver-0` locally). It reads the
+members' files offline (`events/`, `archive/`; the members keep running), uploads inside `lmb.archiver.window`, and
+after each confirmed object appends a line to the member's `<memberDir>/archived.log` (`events`, `raft` or `snapshot`:
+range or position, key, sha). The member re-reads that file at every purge pass: a new line releases the purge
+without a restart. The archiver is its only writer; never edit it by hand.
+
+**Objects** (`<yyyymmdd>` = the trading day the content belongs to, `00000000` before the first roll; one closed day
+per shard = one unit):
+
+| Key in `lmb-worm` | Content |
+|---|---|
+| `events/shard-<S>/<yyyymmdd>/<firstSeq>-<lastSeq>.events.gz` | the day's events `[D_prev+1 .. D]` as the event stream serves them (gzip: `LMBEV001`, shardId i32, tradingDate i32, firstSeq i64, lastSeq i64, little endian, then `[length i32 LE][event]` per event). A member holding only part of the day uploads the range it holds. |
+| `raftlog/shard-<S>/<yyyymmdd>/<startPos>-<endPos>.raft.gz` | the committed Raft log between the previous and this day snapshot (`day-snapshots.txt`), with a header naming shard, terms and positions |
+| `raftlog/shard-<S>/<yyyymmdd>/snapshot-<logPosition>.gz` | that day snapshot's service and consensus-module recordings |
+
+Every object carries user metadata `content-sha256` (SHA-256 of the **uncompressed** content) plus `kind`, `shard`,
+`trading-date` and the range. Events are identical on every member, so every member's archiver tries every unit: the
+first uploads, the others get `ALREADY_PRESENT` and write their own ledger line. The `raftlog/` units are the
+archiver's next stage (in progress; if their content differs between members, their keys gain a `member-<M>/` level
+and archiver.md says so). Until they land, every member's Raft log purge stays held: the disk grows by each day's
+log, and `lmb_cluster_log_purge_held_bytes` > 0 is expected.
+
+Health (labels `shard`, `member`): `lmb_archiver_last_archived_date` (yyyymmdd) is the previous trading date by
+the end of the window; `lmb_archiver_pending_units` is 0 after the window; `lmb_archiver_last_success_timestamp_seconds`
+moves each night; `lmb_archiver_failures_total`, `_conflicts_total`, `_source_changed_total` flat;
+`lmb_archiver_backoff_seconds` 0; `lmb_archiver_in_window` 1 inside the window. On the members:
+`lmb_cluster_purge_held_segments` and `lmb_cluster_log_purge_held_bytes` fall back after each night.
+
+| Watches | Means | Check | Do |
+|---|---|---|---|
+| `LmbArchiverBehind`, `LmbArchiverDayNotArchived`: `lmb_archiver_last_success_timestamp_seconds` old, `lmb_archiver_pending_units` > 0 after the window, no scrape | archiver down or behind | `systemctl status lmb-archiver`, `journalctl -u lmb-archiver`, `lmb_archiver_in_window`, `_source_changed_total` | start it; it restarts forever on its own. A missed night is caught up the next one (oldest first). To catch up now: `LMB_ARCHIVER_WINDOW=` (empty = always) in `/etc/lmb/instances/archiver-0.env`, `systemctl restart lmb-archiver`, remove the line and restart once `pending_units` is 0 (uploads are `Nice`/idle IO, but they read the disk during trading) |
+| `LmbArchiverFailing`: `lmb_archiver_failures_total` rising, `lmb_archiver_backoff_seconds` > 0 | store errors (credentials, endpoint, network, bucket); the round stops and retries with backoff (5 s doubling to 300 s); the process never exits | archiver WARN `archive store error; retrying in N s`; the cause names `bucket/key`: `access denied (check credentials...)` = key, secret, policy or the bucket's region; a timeout or connection refused = endpoint or network; a signature / `RequestTimeTooSkewed` error = the VM's clock. Reproduce with the archiver's key (below: `aws s3 ls s3://lmb-worm/`) | fix the key (rotation below), `/etc/lmb/s3.env` (endpoint off the VM, region, path style) or the network, then `systemctl restart lmb-archiver` (env files are read at start). Nothing is lost meanwhile: purges wait |
+| `LmbArchiveConflict` (page): `lmb_archiver_conflicts_total` > 0 | an object already exists under the unit's key with another `content-sha256`; no ledger line, so the member keeps that range (safe) and goes on with later days | archiver ERROR naming both shas and the member. Every member conflicts: the object came from elsewhere (another venue or a test writing to the same bucket, a manual upload). All members but one: the one whose upload made the object (archiver log) diverges: replayer divergence, `VerifyMain` on a copy of its dir (4.3) | a diverging member is a bug: keep its data, replace it (4.5). A wrong object: copy it aside, delete it (GOVERNANCE: `aws s3api delete-object --bucket lmb-worm --key <key> --version-id <v> --bypass-governance-retention` with an admin key, never the archiver's); the next round uploads the right one. Under COMPLIANCE it cannot be deleted: that range stays held on the members; escalate |
+| `LmbPurgeHeld`: `lmb_cluster_purge_held_segments` > 0 or `lmb_cluster_log_purge_held_bytes` growing for days, disk filling | a purge waits for the bucket | node WARN once per roll naming the held ranges and `archived.log`; `tail <memberDir>/archived.log`; the archiver rows above; archiver WARN `events [a..b] wait: the trading date of that day is unknown here` (a member holding only part of its oldest day needs a peer's object for the date); snapshots outside `day-snapshots.txt` (periodic or manual) are never purged | fix the archiver; the next pass purges. Raft log held until the `raftlog/` stage lands: expected (budget it). Last resort when the disk will fill before the bucket is back: add disk. `requireArchived=false` on the members (rolling restart, 4.3) purges days that are **not** in the bucket: they are then lost for good; set it back to true at once |
+
+**Reading a day from the bucket** (an audit, a lost consumer, a replay by hand). With the archiver's key, read-only
+use is safe (it cannot delete):
+
+```bash
+set -a; . /etc/lmb/s3.env; . /etc/lmb/archiver.env; set +a
+export AWS_ACCESS_KEY_ID=$LMB_S3_ACCESSKEY AWS_SECRET_ACCESS_KEY=$LMB_S3_SECRETKEY AWS_DEFAULT_REGION=$LMB_S3_REGION
+aws s3 ls --endpoint-url "$LMB_S3_ENDPOINT" s3://lmb-worm/events/shard-0/                       # the days held
+aws s3 cp --endpoint-url "$LMB_S3_ENDPOINT" --recursive s3://lmb-worm/events/shard-0/20261201/ day/
+aws s3api head-object --endpoint-url "$LMB_S3_ENDPOINT" --bucket lmb-worm \
+    --key events/shard-0/20261201/<first>-<last>.events.gz --query Metadata    # content-sha256, range
+gunzip -c day/<first>-<last>.events.gz | sha256sum                             # must equal content-sha256
+# MinIO client instead: mc alias set lmb "$LMB_S3_ENDPOINT" "$LMB_S3_ACCESSKEY" "$LMB_S3_SECRETKEY"
+#   mc ls lmb/lmb-worm/events/shard-0/ ; mc cp --recursive lmb/lmb-worm/events/shard-0/20261201/ day/ ; mc stat <object>
+```
+
+Locally (lite) the same objects are plain files: `data/local/s3/lmb-worm/<key>` with `<key>.meta` (the sha);
+`--full`: `mc alias set lmb http://127.0.0.1:9002 lmb-local lmb-local-secret`. The Raft log of a day is under
+`raftlog/shard-<S>/<yyyymmdd>/` the same way. Decoding: the events format is above (Java:
+`io.lmb.archiver.EventDayFormat.Reader`; no CLI). Nothing replays a day from the bucket into a consumer, a member or
+`VerifyMain` yet (section 10): put back by hand only what you can read.
+
+**Credential rotation** (one key per service; the archiver's on `lmb-worm`, post-trade's on `lmb-exports`):
+create the new key with the same policy; write it to `/etc/lmb/archiver.env` (or `posttrade.env`,
+`LMB_S3_ACCESSKEY`/`LMB_S3_SECRETKEY`); `systemctl restart lmb-archiver` (any time: an upload cut short is redone,
+answered `ALREADY_PRESENT` if it had landed) or `systemctl restart lmb@posttrade-0` (after the close: drop copy
+sessions reconnect; sinks resume from their cursors); check `lmb_archiver_failures_total` /
+`lmb_posttrade_export_failures` stay flat over the next round or pass; then revoke the old key. An endpoint or
+provider change is the same with `/etc/lmb/s3.env` (the new bucket must already hold what the members purge
+against: copy the old bucket first, or the members' `archived.log` lines point at objects that are gone).
+
+### 4.12 Trade files
+
+Post-trade's trade store (`pt_trade`, `pt_fill` in PostgreSQL, H2 locally) writes one anonymised file per firm and
+day plus a tape to bucket `lmb-exports` (`lmb.posttrade.export.enabled=true` in every shipped profile;
+`docs/modules/posttrade.md`). Clients will later download them through presigned URLs (not done).
+
+- **When.** A trading date D is over once every shard's trade-store cursor has passed a `DayRolled` to a later date
+  (the ledger's statement rule): normally a few minutes after the last shard's roll (19:00 Paris + one
+  `lmb.posttrade.export.intervalMs` pass, 60 s). A shard that is down or stops rolling holds D and every later date
+  back. Each pass exports, oldest first, the dates that are over, have rows and are not yet in `pt_export_day`, on
+  its own thread: a failing export never stalls the sinks.
+- **What.** `trades/<yyyymmdd>/firm-<firmId>.csv.gz` per firm with fills that day, and `trades/<yyyymmdd>/tape.csv.gz`
+  (always; header only when the date has fills but no trades). Gzip CSV, header row, `\n`. Firm file:
+  `time_utc,ts_ns,shard,symbol_id,side,price_cents,quantity,cl_ord_id,exec_id,liquidity` (only the firm's own fills:
+  no counterparty, session or order; side `B`/`S`, liquidity `M`/`T`/`A`/`N`). Tape:
+  `time_utc,ts_ns,symbol_id,price_cents,quantity,aggressor_side,auction` (every trade, no firm identifiers;
+  aggressor `B`/`S`/empty, auction `Y`/`N`). Metadata `content-sha256` (uncompressed), `trading-date`, `rows`.
+  Done dates: `pt_export_day(trading_date, trades, fills, firms, exported_ts_ns)`.
+- **Health** (alerts `LmbTradeExportBehind`, `LmbTradeExportFailing`, `LmbTradeExportConflict`; `LmbTradeStorePurgeable`
+  is info only while the purge is off). `lmb_posttrade_export_last_date` = the previous trading date after the roll;
+  `lmb_posttrade_export_pending_days` 0; `lmb_posttrade_export_failures` and `_export_conflicts` flat. Failures
+  (bucket, credentials, database): WARN, the pass stops and retries (1 s doubling to 5 min); fix as in 4.11
+  (post-trade's key in `/etc/lmb/posttrade.env`). A conflict (the key exists with other content): ERROR once per key,
+  the date stays not done (retried each pass, its rows never purged), later dates go on.
+
+**Re-running a date** (a file deleted or wrong, a conflict resolved): the pass re-exports any date with rows that
+has no `pt_export_day` row; identical content is answered `ALREADY_PRESENT`, so a re-run is harmless.
+
+```sql
+DELETE FROM pt_export_day WHERE trading_date = 20261201;   -- psql lmb; the next pass (60 s) exports it again
+```
+
+If the content changed (rows added after a late gap, a fix), first move the date's objects out of
+`lmb-exports/trades/<yyyymmdd>/` (no Object Lock there), or the pass reports a conflict. Never re-run a date whose
+rows were already purged: it exports nothing and the bucket copy is the only one.
+
+**Retention (30 days, off).** A date is purgeable when its export is done and it is more than
+`lmb.posttrade.tradestore.retentionDays` (30) calendar days before the latest trading date in the store (not the
+wall clock: a stopped venue deletes nothing). With `lmb.posttrade.tradestore.purgeEnabled=false` (the default and
+every shipped profile) nothing is deleted: INFO `trade store retention disabled ... would delete ...` once per day
+and `lmb_posttrade_store_purgeable_rows`. To enable it later:
+
+1. Check every purgeable date is in the bucket: `SELECT * FROM pt_export_day ORDER BY trading_date` and
+   `aws s3 ls --recursive s3://lmb-exports/trades/` (keys and sizes); `lmb_posttrade_export_conflicts` flat.
+2. Take a dump first (`lmb-hosted-pgdump.service`, 2.5).
+3. `lmb.posttrade.tradestore.purgeEnabled=true` in the topology (hosted: `topology-hosted.properties`; `check.py`
+   then warns), `systemctl restart lmb@posttrade-0` after the close.
+4. The next pass deletes, one transaction per date, the `pt_trade`/`pt_fill` rows of the purgeable dates (INFO
+   `trade store retention: deleted trading date D (...)`, `lmb_posttrade_store_purged_rows`). Never `pt_cursor`,
+   `pt_gap`, `pt_export_day`, the files, the ledger's tables or the event stream. Afterwards the files are the only
+   copy of those fills (drop copy catch-up reads the event stream, not the store).
 
 ---
 
@@ -745,22 +931,35 @@ Every run ends with the replayer comparing `CommandApplied.chainHash` for the wh
 reconciliation of the event stream against drop copy, Kafka and ClickHouse (counts and hashes). A
 failure test that only checks "the system came back" is not a correctness test.
 
-**Soak test** (lost days, 4.9-4.10): `scripts/soak-test.sh` runs the real venue without Docker
-(`local-up.sh --shards 1 --members 3`, every service; data `data/soak`, report `data/soak-report/summary.txt`)
-with the compressed calendar (`--cycle-sec`, 36), event retention 2 days, Raft log retention 1 day (64 KB log terms and archive segments, so a light flow
-purges daily) and
-`LoadGeneratorMain` at 10 orders/s, relaunched whenever it ends. Scenarios (`--only <name>`, repeatable):
-`normal` (`--days` 10: one trading day per cycle, day snapshots on every member, ledger days closed and
-statement files, no gap counter moves), `venue-down` (4 cycles: late roll straight to the calendar's date,
-`skipped_trading_days` = the weekdays in between, trading resumes), `cp-down` (both control planes down across a
-close and the next open: no roll meanwhile, then a late roll; `EXPIRED_TRANSITION` lines are counted, not
-failed), `consumers` (ledger, post-trade, then market data A down until every member purged past its cursor:
-gap counted, catches up, same pid a cycle later), `member` (a follower down two rolls until its peers' log
-start passed it: re-seeded or relaunched after exit 3, catches up), `cold` (down and up mid-day, then at the
-roll). The final checks always run: all processes alive, every member and the control plane on the calendar's
-date, no gap counter moved outside the scenario that causes it, replayer divergence 0 and verified up to the
-leader's seq, no `ERROR` line or stack trace in any log (distinct ones in `errors.txt`). Exit 1 on any failed
-check; the data dir is kept then. About 35 min; 13 JVMs plus the load generator, about 2.5 GB.
+**Soak test** (lost days and the S3 archive, 4.9-4.12): `scripts/soak-test.sh` runs the real venue without Docker
+(`local-up.sh --shards 1 --members 3`, every service including `archiver-0`; data `data/soak`, report
+`data/soak-report/summary.txt`) with the compressed calendar (`--cycle-sec`, 36), event retention 2 days, Raft log
+retention 1 day (64 KB log terms and archive segments, so a light flow purges daily), the purge gate on
+(`lmb.cluster.purge.requireArchived=true`: retention deletes only what `archived.log` covers), the archiver lite
+(buckets as directories under `data/soak/s3`, window empty, `lmb.archiver.pollSec=5`), the trade export
+(`lmb.posttrade.export.intervalMs=5000`) and `LoadGeneratorMain` at 10 orders/s, relaunched whenever it ends.
+Scenarios (`--only <name>`, repeatable): `normal` (`--days` 10: one trading day per cycle, day snapshots on every
+member, ledger days closed and statement files, no gap counter moves; every closed day has its
+`events/`, `raftlog/` range and day `snapshot-` objects and an `events`, `raft` and `snapshot` line in every member's
+`archived.log`; held metrics and `lmb_archiver_pending_units` back to 0; no member's first event seq or log start
+beyond what the bucket holds contiguously from seq 1 / position 0), `venue-down` (4 cycles: late roll straight to
+the calendar's date, `skipped_trading_days` = the weekdays in between, trading resumes), `cp-down` (both control
+planes down across a close and the next open: no roll meanwhile, then a late roll; `EXPIRED_TRANSITION` lines are
+counted, not failed), `consumers` (ledger, post-trade, then market data A down until every member purged past its
+cursor: gap counted, catches up, same pid a cycle later), `member` (a follower down two rolls until its peers' log
+start passed it: re-seeded or relaunched after exit 3, catches up; then held 0 and nothing purged beyond the
+bucket), `cold` (down and up mid-day, then at the roll), `archiver` (`archiver-0` down across two rolls and until
+both purges are held: `lmb_cluster_purge_held_segments` and `_log_purge_held_bytes` > 0, no new object, first
+event seqs and log starts still within the bucket; restarted: the missed days archived on every member, uploaded
+oldest first (object mtimes), held back to 0, first event seq and log start move on). The final checks always run:
+all processes alive, every member and the control plane on the calendar's date, no gap counter moved outside the
+scenario that causes it, replayer divergence 0 and verified up to the leader's seq, every closed day seen archived
+(the re-seeded member excused for the days it missed), the bucket's events contiguous through the latest day start,
+held 0, `lmb_archiver_failures` and `_conflicts` 0, the trade export caught up and, per closed date with trades,
+`trades/<date>/tape.csv.gz` rows = the date's `pt_trade` rows and the firm files' rows = its `pt_fill` rows
+(`posttrade-0` is stopped for the H2 query and relaunched), no `ERROR` line or stack trace in any log (distinct ones
+in `errors.txt`). Exit 1 on any failed check; the data dir is kept then. About 45 min; 14 JVMs plus the load
+generator, about 2.7 GB.
 
 ---
 
@@ -785,7 +984,9 @@ check; the data dir is kept then. About 35 min; 13 JVMs plus the load generator,
 | `scripts/lmb-upgrade` | overnight release: preconditions, verification with the new build, rolling switch, rollback (4.3) |
 | `scripts/testing/test-lmb-upgrade`, `stub-upgrade-env` | JVM-free rehearsal of `lmb-upgrade` |
 | `deploy/bin/` | production launcher, thread pinning, PTP exporter (used by bare metal and the image) |
-| `deploy/hosted/` | small hosted profile (2.5): topology, env, systemd drop-ins and timers, nightly scripts, `install.sh`, `check.py` |
+| `deploy/hosted/` | small hosted profile (2.5): topology, env (`etc/s3.env`: S3 endpoint), systemd drop-ins and timers, nightly scripts, `install.sh`, `check.py` |
+| `deploy/baremetal/systemd/lmb-archiver.service` | the S3 archiver unit (4.11; used by the hosted profile) |
+| `scripts/testing/s3-it.sh` | objectstore integration test against a throwaway MinIO container (127.0.0.1:29400) |
 
 ---
 
@@ -802,11 +1003,29 @@ leader detection from the Prometheus format with a fake `curl`; `--dry-run` agai
 distribution (correctly reports which main classes are not built yet); YAML and JSON files parse;
 systemd units pass `systemd-analyze verify` apart from the binaries that do not exist on the build host.
 
-Soak (2026-12-01, `scripts/soak-test.sh`, real JVMs, 1 x 3, cycle 36 s, about 60 trading days in 23 min;
-56 checks, all passed): normal days, whole venue and control plane down (late rolls, skipped days counted),
-ledger, post-trade and market data past the retention (gaps counted, no crash loop), member re-seeded (on
-the shard's trading date and day start at once), cold restarts mid-day and at the roll, replayer clean, no
-ERROR line or stack trace in any log. The soak runs only without Docker: PostgreSQL, Kafka, ClickHouse, MinIO and Envoy are not exercised.
+Soak (2026-12-02, `scripts/soak-test.sh`, real JVMs, 1 x 3 plus `archiver-0`, cycle 36 s, 39 trading days from
+20261202 to 20270128 in 25 min; 79 checks, 78 passed, the one failure in the soak's own check, see below): normal
+days, whole venue and control plane down (late rolls, skipped days counted), ledger, post-trade and market data past the retention (gaps counted, no
+crash loop), member re-seeded (on the shard's trading date and day start at once), cold restarts mid-day and at the
+roll, archiver down for three days (purges held, nothing purged beyond the bucket, the missed days uploaded oldest
+first, both purges resume), every closed day's events, Raft log and day snapshot in the bucket with ledger lines on
+every member (also the days a member was down, on the other two), the trade export equal to the trade store for 37
+dates (tape rows = `pt_trade`, firm rows = `pt_fill`), replayer clean, no store failure or conflict, no ERROR line
+or stack trace in any log. The one failure: `late roll counted` in cp-down asked for at least one skipped day, but
+the control plane came back before a second boundary and rolled one day late with none skipped, which is correct;
+the check no longer asks for a skipped day (venue-down still checks for at least 3). Bugs the soak found and that were fixed
+before this run: Raft log ranges dated `00000000` when the archiver ran two rolls behind, and a re-seeded member's
+first segment holding the event purge for ever. The soak uses the file object store (buckets as directories) and
+runs only without Docker: PostgreSQL, Kafka, ClickHouse, MinIO and Envoy are not exercised.
+
+S3 archive (2026-12-02): `objectstore` `S3ObjectStoreIT` against MinIO (`scripts/testing/s3-it.sh`: single and
+multipart uploads, Object Lock retention, conflicts, bad credentials, unreachable endpoint); `archiver`
+`ArchiverClusterTest` and `ArchiveEndToEndTest` (three real members; events, Raft log and snapshot units; purge
+released only after archiving; failing store and conflicts; a re-seeded member; replay verified from the bucket
+alone); cluster-node `PurgeGateTest`; posttrade `TradeExportTest` (H2 and a local-directory store); the soak above.
+The compose MinIO (`bitnamilegacy/minio:2024.10.13`, buckets and Object Lock created by `minio-init`) was started and
+removed once with Docker. Not run: real AWS S3 or another provider, the archiver against MinIO in a full start
+(`--full`), the hosted unit on a VM, the 4.11 and 4.12 procedures themselves.
 
 Not verified until the modules land: anything involving real JVMs (actual start-up times, RSS against the
 3 GB budget, that each service honours the `-D` keys passed, that `ClusterTool list-members` output
@@ -845,3 +1064,26 @@ must be measured on the target hardware.
    and session logs, nor the surveillance day files; the hosted profile wipes Artio state nightly (FIX sequence
    reset) and prunes day files from outside. Request in-process bounds (Artio archive pruning below the oldest
    resendable position, a surveillance retention key) so a crash restart and the nightly reset are the same path.
+10. **S3 archive and trade files (4.11, 4.12).**
+    - Raft log ranges and day snapshots (`raftlog/...`) are not archived yet: under `requireArchived=true` every
+      member's Raft log purge stays held and the disk grows by each day's log until that stage lands
+      (`lmb_cluster_log_purge_held_bytes` > 0 everywhere, so a "purge held" alert fires for real meanwhile).
+    - No replay from S3: nothing reads `lmb-worm` back (no consumer reopens from the bucket, no member restore, no
+      `VerifyMain` or replayer input, no CLI to decode an `.events.gz`); a lost consumer's purged range is in the bucket
+      but must be read by hand (4.11).
+    - Presigned download URLs of the trade files for clients are not done (`objectstore` has no presign).
+    - A member that holds only part of its oldest day waits for a peer's object to learn its date; if no member
+      holds the whole day, that range is never archived nor purged. Snapshots outside `day-snapshots.txt`
+      (periodic, manual) are never purged.
+    - A conflict needs an operator; under COMPLIANCE a wrong object cannot be removed and the range stays held.
+    - Trade files: a shard that stops rolling holds every later export (and so retention) back; the exporter fails
+      (WARN, counted) until the trade store sink has opened once; a shard added later is not seen until the store
+      opens with it; rows written after a gap that purged their `DayRolled` are filed under the previous date;
+      retention never deletes files.
+    - `lmb-exports` has no Object Lock and no lifecycle; `lmb-worm` lifecycle (deletion after the lock) is the bucket
+      owner's decision.
+    - The local MinIO is an archived Bitnami build with no security updates (1.2); the lite profile's buckets are
+      plain directories without Object Lock.
+    - The archiver runs in every profile (local `archiver-0`, hosted and bare metal `lmb-archiver.service` per
+      matcher host, Kubernetes a sidecar per member pod); only the local and hosted profiles have been run.
+      `scripts/lmb-upgrade` restarts `lmb-archiver.service` when listed (`scripts/testing/test-lmb-upgrade`).

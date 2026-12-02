@@ -3,6 +3,7 @@ package io.lmb.replayer;
 import io.lmb.api.ShardStateMachine;
 import io.lmb.cluster.RaftLogReader;
 import org.agrona.DirectBuffer;
+import org.agrona.concurrent.UnsafeBuffer;
 
 import java.nio.ByteOrder;
 import java.util.List;
@@ -54,10 +55,36 @@ public final class SnapshotLoader
                 // state consumes the messages
             }
         }
+        return finish(state, machine, snapshot.logPosition(),
+            "snapshot recording " + snapshot.recordingId() + " in " + archive.dir(), "recording.log");
+    }
+
+    /**
+     * Restores from a snapshot recording's messages held in memory, in recording order: the service section of an
+     * archived {@code raftlog/shard-S/<date>/snapshot-<logPosition>.gz} object (docs/modules/archiver.md).
+     */
+    public static Loaded load(final List<byte[]> messages, final long logPosition, final ShardStateMachine machine)
+    {
+        final State state = new State(machine);
+        final UnsafeBuffer buffer = new UnsafeBuffer(new byte[0]);
+        for (final byte[] m : messages)
+        {
+            if (state.ended)
+            {
+                break;
+            }
+            buffer.wrap(m);
+            state.onMessage(buffer, 0, m.length, 0);
+        }
+        return finish(state, machine, logPosition, "archived snapshot at " + logPosition, "its key");
+    }
+
+    private static Loaded finish(
+        final State state, final ShardStateMachine machine, final long logPosition, final String what, final String source)
+    {
         if (!state.ended)
         {
-            throw new IllegalStateException("snapshot recording " + snapshot.recordingId() + " in " + archive.dir() +
-                (state.headerSeen ? " ended before its END message" : " has no LMB snapshot HEADER"));
+            throw new IllegalStateException(what + (state.headerSeen ? " ended before its END message" : " has no LMB snapshot HEADER"));
         }
         machine.onSnapshotLoaded();
         if (machine.lastEventSeq() != state.lastEventSeq)
@@ -65,10 +92,10 @@ public final class SnapshotLoader
             throw new IllegalStateException("machine restored lastEventSeq " + machine.lastEventSeq() +
                 " but the snapshot recorded " + state.lastEventSeq);
         }
-        if (state.logPosition != snapshot.logPosition())
+        if (state.logPosition != logPosition)
         {
-            throw new IllegalStateException("snapshot HEADER logPosition " + state.logPosition +
-                " differs from recording.log " + snapshot.logPosition());
+            throw new IllegalStateException("snapshot HEADER logPosition " + state.logPosition + " differs from " +
+                source + " " + logPosition);
         }
         return new Loaded(state.logPosition, state.lastEventSeq, state.chunks);
     }

@@ -3,6 +3,7 @@ package io.lmb.posttrade.store;
 import io.lmb.common.Events;
 import io.lmb.posttrade.PostTradeMetrics;
 import io.lmb.api.PostTradeSink;
+import io.lmb.sbe.DayRolledDecoder;
 import io.lmb.sbe.ExecType;
 import io.lmb.sbe.ExecutionReportDecoder;
 import io.lmb.sbe.LiquidityFlag;
@@ -29,6 +30,10 @@ import java.sql.Types;
  * (shard_id, event_seq) ({@code ON CONFLICT DO NOTHING}), so two instances, or a lost cursor, cannot
  * duplicate rows. Transactions commit every {@code commitIntervalMs} or {@code commitBatch} rows.
  * Events lost to retention ({@link #onGap}) leave one {@code pt_gap} row, committed with the cursor.
+ *
+ * <p>Every row carries the shard's trading date: that of the latest {@code DayRolled} the store saw on the shard
+ * (0 before the first), kept in {@code pt_cursor.trading_date} with the cursor so a restart continues with it. After a
+ * gap that purged a {@code DayRolled}, rows keep the date of the last one seen until the next.
  */
 public final class TradeStore implements PostTradeSink
 {
@@ -45,6 +50,7 @@ public final class TradeStore implements PostTradeSink
     private final MessageHeaderDecoder header = new MessageHeaderDecoder();
     private final TradeDecoder trade = new TradeDecoder();
     private final ExecutionReportDecoder report = new ExecutionReportDecoder();
+    private final DayRolledDecoder rolled = new DayRolledDecoder();
 
     private Connection connection;
     private PreparedStatement insertTrade;
@@ -52,6 +58,7 @@ public final class TradeStore implements PostTradeSink
     private PreparedStatement updateCursor;
     private PreparedStatement insertGap;
     private long[] cursor;
+    private int[] tradingDate;
     private boolean[] cursorDirty;
     private int pendingTrades;
     private int pendingFills;
@@ -84,9 +91,10 @@ public final class TradeStore implements PostTradeSink
         SchemaMigrator.migrate(connection);
         connection.setAutoCommit(false);
         cursor = new long[shardCount];
+        tradingDate = new int[shardCount];
         cursorDirty = new boolean[shardCount];
         try (PreparedStatement ps = connection.prepareStatement(
-            "SELECT shard_id, event_seq FROM pt_cursor WHERE consumer = ?"))
+            "SELECT shard_id, event_seq, trading_date FROM pt_cursor WHERE consumer = ?"))
         {
             ps.setString(1, consumer);
             final boolean[] seen = new boolean[shardCount];
@@ -98,12 +106,14 @@ public final class TradeStore implements PostTradeSink
                     if (s < shardCount)
                     {
                         cursor[s] = rs.getLong(2);
+                        tradingDate[s] = rs.getInt(3);
                         seen[s] = true;
                     }
                 }
             }
             try (PreparedStatement ins = connection.prepareStatement(
-                "INSERT INTO pt_cursor (consumer, shard_id, event_seq) VALUES (?, ?, 0) ON CONFLICT DO NOTHING"))
+                "INSERT INTO pt_cursor (consumer, shard_id, event_seq, trading_date) VALUES (?, ?, 0, 0) " +
+                "ON CONFLICT DO NOTHING"))
             {
                 for (int s = 0; s < shardCount; s++)
                 {
@@ -120,14 +130,14 @@ public final class TradeStore implements PostTradeSink
         connection.commit();
         insertTrade = connection.prepareStatement(
             "INSERT INTO pt_trade (shard_id, event_seq, exec_id, match_id, symbol_id, price, quantity, buy_order_id, " +
-            "sell_order_id, buy_firm_id, sell_firm_id, aggressor_side, is_auction, ts_ns, log_position) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING");
+            "sell_order_id, buy_firm_id, sell_firm_id, aggressor_side, is_auction, ts_ns, log_position, " +
+            "trading_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING");
         insertFill = connection.prepareStatement(
             "INSERT INTO pt_fill (shard_id, event_seq, exec_id, match_id, order_id, cl_ord_id, session_id, firm_id, " +
-            "account_id, symbol_id, side, last_qty, last_px, leaves_qty, cum_qty, liquidity, ts_ns) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING");
+            "account_id, symbol_id, side, last_qty, last_px, leaves_qty, cum_qty, liquidity, ts_ns, " +
+            "trading_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING");
         updateCursor = connection.prepareStatement(
-            "UPDATE pt_cursor SET event_seq = ? WHERE consumer = ? AND shard_id = ? AND event_seq < ?");
+            "UPDATE pt_cursor SET event_seq = ?, trading_date = ? WHERE consumer = ? AND shard_id = ? AND event_seq < ?");
         insertGap = connection.prepareStatement(
             "INSERT INTO pt_gap (consumer, shard_id, last_seq, first_seq, detected_ts_ns) VALUES (?, ?, ?, ?, ?) " +
             "ON CONFLICT DO NOTHING");
@@ -190,6 +200,7 @@ public final class TradeStore implements PostTradeSink
             ps.setBoolean(13, trade.isAuction() == io.lmb.sbe.BooleanType.TRUE);
             ps.setLong(14, Events.timestampNs(buffer, offset));
             ps.setLong(15, Events.logPosition(buffer, offset));
+            ps.setInt(16, tradingDate[shardId]);
             ps.addBatch();
             pendingTrades++;
         }
@@ -217,9 +228,15 @@ public final class TradeStore implements PostTradeSink
                 ps.setLong(15, report.cumQty());
                 ps.setString(16, liquidity(report.liquidity()));
                 ps.setLong(17, Events.timestampNs(buffer, offset));
+                ps.setInt(18, tradingDate[shardId]);
                 ps.addBatch();
                 pendingFills++;
             }
+        }
+        else if (templateId == DayRolledDecoder.TEMPLATE_ID)
+        {
+            rolled.wrapAndApplyHeader(buffer, offset, header);
+            tradingDate[shardId] = rolled.tradingDate();
         }
         cursor[shardId] = eventSeq;
         cursorDirty[shardId] = true;
@@ -283,9 +300,10 @@ public final class TradeStore implements PostTradeSink
             if (cursorDirty[s])
             {
                 updateCursor.setLong(1, cursor[s]);
-                updateCursor.setString(2, consumer);
-                updateCursor.setInt(3, s);
-                updateCursor.setLong(4, cursor[s]);
+                updateCursor.setInt(2, tradingDate[s]);
+                updateCursor.setString(3, consumer);
+                updateCursor.setInt(4, s);
+                updateCursor.setLong(5, cursor[s]);
                 updateCursor.addBatch();
             }
         }

@@ -26,7 +26,9 @@
     <module>posttrade</module>
     <module>ledger</module>
     <module>access</module>
+    <module>objectstore</module>
     <module>replayer</module>
+    <module>archiver</module>
     <module>tools</module>
     <module>dist</module>
   </modules>
@@ -77,7 +79,9 @@
       <dependency><groupId>io.lmb</groupId><artifactId>lmb-posttrade</artifactId><version>${project.version}</version></dependency>
       <dependency><groupId>io.lmb</groupId><artifactId>lmb-ledger</artifactId><version>${project.version}</version></dependency>
       <dependency><groupId>io.lmb</groupId><artifactId>lmb-access</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>io.lmb</groupId><artifactId>lmb-objectstore</artifactId><version>${project.version}</version></dependency>
       <dependency><groupId>io.lmb</groupId><artifactId>lmb-replayer</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>io.lmb</groupId><artifactId>lmb-archiver</artifactId><version>${project.version}</version></dependency>
       <dependency><groupId>io.lmb</groupId><artifactId>lmb-tools</artifactId><version>${project.version}</version></dependency>
 
       <!-- Aeron stack: individual artifacts, never aeron-all (it shades Agrona and clashes with Artio) -->
@@ -109,6 +113,7 @@
       <dependency><groupId>com.zaxxer</groupId><artifactId>HikariCP</artifactId><version>${hikari.version}</version></dependency>
       <dependency><groupId>io.javalin</groupId><artifactId>javalin</artifactId><version>${javalin.version}</version></dependency>
       <dependency><groupId>software.amazon.awssdk</groupId><artifactId>s3</artifactId><version>${awssdk.version}</version></dependency>
+      <dependency><groupId>software.amazon.awssdk</groupId><artifactId>url-connection-client</artifactId><version>${awssdk.version}</version></dependency>
       <dependency><groupId>com.clickhouse</groupId><artifactId>clickhouse-jdbc</artifactId><version>${clickhouse.version}</version></dependency>
 
       <!-- test -->

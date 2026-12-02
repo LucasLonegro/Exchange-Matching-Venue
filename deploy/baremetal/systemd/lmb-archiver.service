@@ -1,0 +1,38 @@
+# The S3 archiver of this host (docs/modules/archiver.md, docs/operations.md 4.11): uploads the closed trading days of
+# the members whose directories are under /var/lib/lmb/cluster-node to bucket lmb-worm and appends to their
+# archived.log, which releases their event and Raft log purge (lmb.cluster.purge.requireArchived=true).
+# Not an lmb@ instance: it runs no Aeron client and needs no media driver. One per host that runs members.
+# Configuration: /etc/lmb/lmb.env, /etc/lmb/archiver.env (S3 credentials), /etc/lmb/instances/archiver-0.env.
+# `systemctl start` returns once the process printed LMB_READY (store opened, loop started).
+[Unit]
+Description=LMB S3 archiver
+Documentation=file:///opt/lmb/current/docs/operations.md
+After=network-online.target
+Wants=network-online.target
+PartOf=lmb.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=lmb
+Group=lmb
+ExecStart=/opt/lmb/current/bin/lmb-service archiver-0
+ExecStartPost=+/opt/lmb/current/bin/lmb-wait-ready lmb-archiver.service 300
+TimeoutStartSec=330
+# Store errors never stop it (backoff inside); restart forever on anything else.
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGTERM
+# lmb.archiver.stopTimeoutSec (30) for an upload in flight, then the JVM exits
+TimeoutStopSec=45
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/lmb /var/log/lmb
+SyslogIdentifier=lmb-archiver-0
+
+[Install]
+WantedBy=lmb.target

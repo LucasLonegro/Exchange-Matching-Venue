@@ -803,7 +803,7 @@
     },
     {
       "type": "row",
-      "title": "Feeds, control plane, time",
+      "title": "S3 archive and trade files",
       "id": 26,
       "collapsed": false,
       "gridPos": {
@@ -816,8 +816,327 @@
     },
     {
       "type": "timeseries",
-      "title": "Feed gap ratio",
+      "title": "Archiver pending units",
       "id": 27,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 86
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:archiver_pending_units",
+          "legendFormat": "shard {{shard}} m{{member}}"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Last archived date",
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 86
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:archiver_last_archived_date",
+          "legendFormat": "shard {{shard}} m{{member}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Archiver upload rate",
+      "id": 29,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 86
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:archiver_uploaded_bytes:rate5m",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Archiver store errors (1h) and backoff",
+      "id": 30,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 94
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:archiver_failures:increase1h",
+          "legendFormat": "errors {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "lmb:archiver_backoff_seconds",
+          "legendFormat": "backoff s {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Purge held (event segments)",
+      "id": 31,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 94
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:purge_held_segments",
+          "legendFormat": "shard {{shard}} m{{member}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Purge held (Raft log bytes)",
+      "id": 32,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 94
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:log_purge_held_bytes",
+          "legendFormat": "shard {{shard}} m{{member}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Trade export pending days",
+      "id": 33,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 102
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:posttrade_export_pending_days",
+          "legendFormat": "pending"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Trade export failures (1h)",
+      "id": 34,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 102
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:posttrade_export_failures:increase1h",
+          "legendFormat": "failures"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Trade store purgeable rows",
+      "id": 35,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 102
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "lmb:posttrade_store_purgeable_rows",
+          "legendFormat": "rows"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Feeds, control plane, time",
+      "id": 36,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 110
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Feed gap ratio",
+      "id": 37,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -826,7 +1145,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 86
+        "y": 111
       },
       "fieldConfig": {
         "defaults": {
@@ -851,7 +1170,7 @@
     {
       "type": "timeseries",
       "title": "Stale venues",
-      "id": 28,
+      "id": 38,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -860,7 +1179,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 86
+        "y": 111
       },
       "fieldConfig": {
         "defaults": {
@@ -885,7 +1204,7 @@
     {
       "type": "timeseries",
       "title": "Control plane lock holders",
-      "id": 29,
+      "id": 39,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -894,7 +1213,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 94
+        "y": 119
       },
       "fieldConfig": {
         "defaults": {
@@ -919,7 +1238,7 @@
     {
       "type": "timeseries",
       "title": "Access directory age (oldest gateway)",
-      "id": 30,
+      "id": 40,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -928,7 +1247,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 94
+        "y": 119
       },
       "fieldConfig": {
         "defaults": {
@@ -953,7 +1272,7 @@
     {
       "type": "timeseries",
       "title": "Auth failures",
-      "id": 31,
+      "id": 41,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -962,7 +1281,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 102
+        "y": 127
       },
       "fieldConfig": {
         "defaults": {
@@ -987,7 +1306,7 @@
     {
       "type": "timeseries",
       "title": "PTP offset |abs|",
-      "id": 32,
+      "id": 42,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -996,7 +1315,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 102
+        "y": 127
       },
       "fieldConfig": {
         "defaults": {
@@ -1021,7 +1340,7 @@
     {
       "type": "timeseries",
       "title": "Targets up",
-      "id": 33,
+      "id": 43,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1030,7 +1349,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 110
+        "y": 135
       },
       "fieldConfig": {
         "defaults": {

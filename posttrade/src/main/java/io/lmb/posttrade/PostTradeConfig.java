@@ -3,6 +3,7 @@ package io.lmb.posttrade;
 import io.lmb.common.Topology;
 
 import java.nio.file.Path;
+import java.util.function.Function;
 
 /**
  * Configuration of one post-trade instance. Every key is looked up as system property / environment variable,
@@ -23,6 +24,14 @@ public final class PostTradeConfig
     public String dbPassword = "";
     public long commitIntervalMs = 100;
     public int commitBatch = 1000;
+    /** Daily trade files to the export bucket (off the sink thread). */
+    public boolean exportEnabled;
+    public String exportBucket = "lmb-exports";
+    public long exportIntervalMs = 60_000;
+    /** Object store settings ({@code lmb.s3.*}), looked up like every other key. */
+    public Function<String, String> s3Config = k -> null;
+    public int retentionDays = 30;
+    public boolean purgeEnabled;
 
     public boolean dropCopyEnabled = true;
     public int dropCopyPort;
@@ -66,6 +75,12 @@ public final class PostTradeConfig
         c.dbPassword = t.get("lmb.posttrade.db.password", c.dbPassword);
         c.commitIntervalMs = t.getLong("lmb.posttrade.tradestore.commitIntervalMs", c.commitIntervalMs);
         c.commitBatch = t.getInt("lmb.posttrade.tradestore.commitBatch", c.commitBatch);
+        c.exportEnabled = t.getBool("lmb.posttrade.export.enabled", c.exportEnabled);
+        c.exportBucket = t.get("lmb.posttrade.export.bucket", c.exportBucket);
+        c.exportIntervalMs = t.getLong("lmb.posttrade.export.intervalMs", c.exportIntervalMs);
+        c.s3Config = k -> t.get(k, null);
+        c.retentionDays = t.getInt("lmb.posttrade.tradestore.retentionDays", c.retentionDays);
+        c.purgeEnabled = t.getBool("lmb.posttrade.tradestore.purgeEnabled", c.purgeEnabled);
 
         c.dropCopyEnabled = t.getBool("lmb.posttrade.dropcopy.enabled", c.dropCopyEnabled);
         c.dropCopyPort = t.dropCopyFixPort() + instance;

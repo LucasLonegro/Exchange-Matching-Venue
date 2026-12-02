@@ -18,7 +18,8 @@
 # Environment (defaults fit the bare-metal systemd units):
 #   LMB_TOPOLOGY=/etc/lmb/topology.properties   shards, members, hosts, base ports (lmb.shards, lmb.members)
 #   LMB_UPGRADE_SHARDS="0 1 .."     shards to switch (default all)
-#   LMB_UPGRADE_SERVICES="gateway-0@host ..."   other lmb@ instances, switched after the shards, in order
+#   LMB_UPGRADE_SERVICES="gateway-0@host ..."   other lmb@ instances, switched after the shards, in order; a name
+#                                   ending in .service is a unit of its own, e.g. lmb-archiver.service@host
 #   LMB_UPGRADE_LINK=/opt/lmb/current           the live-release symlink (one per host)
 #   LMB_UPGRADE_DEADLINE=06:30      HH:MM on the trading date (LMB_UPGRADE_TZ=Europe/Paris), or @<epoch>;
 #                                   set it to the pre-open. LMB_UPGRADE_MARGIN_SEC=1800: no step starts later
@@ -30,7 +31,7 @@
 #   LMB_UPGRADE_REMOTE="ssh -o BatchMode=yes {host}"   how to run a command on a host; hosts in
 #                                   LMB_UPGRADE_LOCAL_HOSTS (localhost 127.0.0.1 $(hostname)) or an empty
 #                                   LMB_UPGRADE_REMOTE run locally
-#   LMB_UPGRADE_SYSTEMCTL=systemctl  called as: <it> restart lmb@<instance>.service
+#   LMB_UPGRADE_SYSTEMCTL=systemctl  called as: <it> restart lmb@<instance>.service (or <name>.service)
 #   LMB_UPGRADE_WAIT_READY="<link>/bin/lmb-wait-ready"   called as: <it> <instance> <timeout>
 #   LMB_UPGRADE_VERIFY="java -cp <release>/lib/* io.lmb.replayer.VerifyMain" (JAVA, LMB_UPGRADE_VERIFY_JAVA_OPTS)
 #   LMB_UPGRADE_READY_TIMEOUT=600  LMB_UPGRADE_CATCHUP_SEC=300  LMB_UPGRADE_POLL_SEC=1
@@ -176,8 +177,9 @@ shard_units() {
 service_units() { local x; for x in ${LMB_UPGRADE_SERVICES:-}; do echo "${x%%@*} $([[ "$x" == *@* ]] && echo "${x#*@}" || echo 127.0.0.1)"; done; }
 
 restart_unit() {  # restart_unit <instance> <host>: restart, wait ready; for a node also caught up
-  local inst="$1" host="$2" s m
-  on_words "$host" "$SYSTEMCTL" restart "lmb@$inst.service" || { WHY="$inst: restart failed"; return 1; }
+  local inst="$1" host="$2" s m unit="lmb@$1.service"
+  [[ "$inst" == *.service ]] && unit="$inst"
+  on_words "$host" "$SYSTEMCTL" restart "$unit" || { WHY="$inst: restart failed"; return 1; }
   on_words "$host" "$WAIT_READY" "$inst" "$READY_TIMEOUT" || { WHY="$inst: not ready within ${READY_TIMEOUT}s"; return 1; }
   if [[ "$inst" =~ ^node-([0-9]+)-([0-9]+)$ ]]; then
     s="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"

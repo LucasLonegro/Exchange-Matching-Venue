@@ -105,6 +105,11 @@ class Topo:
         for i in range(self.i("lmb.ledger.instances", 1)):
             t.append((f"ledger-{i}", "lmb-ledger", self.get(f"lmb.ledger.{i}.host", "127.0.0.1"),
                       self.i("lmb.ledger.metricsPort", 9820) + i, {"instance_id": str(i)}))
+        aport = self.i("lmb.archiver.metricsPort", 9830)
+        for i in range(self.i("lmb.archiver.instances", 1)):
+            # one per matcher host, each instance 0 on its own host (prod), so one port everywhere
+            t.append((f"archiver-{i}", "lmb-archiver", self.get(f"lmb.archiver.{i}.host", "127.0.0.1"),
+                      self.i(f"lmb.archiver.{i}.metricsPort", aport), {"archiver": str(i)}))
         rbase = self.i("lmb.replayer.metricsPort", 9900)
         for s in range(self.shards()):
             # one replayer per shard; local runs pass -Dlmb.replayer.metricsPort=base+shard
@@ -244,6 +249,7 @@ def recording_rules(n):
     if n.get("CONTROLPLANE_LOCK_HELD"):
         rec("lmb:controlplane_lock_holders", f"sum ({n['CONTROLPLANE_LOCK_HELD']})")
     lost_days_rules(n, rec)
+    archive_rules(n, rec)
     if n.get("PTP_OFFSET"):
         rec("lmb:ptp_offset_seconds:abs", f"max by (instance) (abs({n['PTP_OFFSET']})) * {n['PTP_OFFSET_TO_SECONDS']}")
     return {"groups": [{"name": "lmb-recording", "interval": "5s", "rules": rules}]}
@@ -303,6 +309,80 @@ def lost_days_rules(n, rec):
         rec("lmb:posttrade_sink_gaps:increase24h", sink_gaps)
     if n.get("POSTTRADE_DROPCOPY_CURSOR_CLAMPED_TOTAL"):
         rec("lmb:dropcopy_cursor_clamped:increase24h", inc("POSTTRADE_DROPCOPY_CURSOR_CLAMPED_TOTAL", "24h"))
+
+
+def archive_rules(n, rec):
+    """S3 archive, purge gate, daily trade files (runbooks 4.11, 4.12). The archiver's pending units keep the
+    process (instance) label so they can be joined with its upload window."""
+    sl, ml = n["SHARD_LABEL"], n["MEMBER_LABEL"]
+    sm = f"by ({sl}, {ml}) "
+
+    def put(name, key, expr):
+        if n.get(key):
+            rec(name, expr.format(m=n[key]))
+
+    put("lmb:archiver_pending_units", "ARCHIVER_PENDING_UNITS", "max by (instance, " + sl + ", " + ml + ") ({m})")
+    put("lmb:archiver_in_window", "ARCHIVER_IN_WINDOW", "max by (instance) ({m})")
+    put("lmb:archiver_backoff_seconds", "ARCHIVER_BACKOFF_SECONDS", "max by (instance) ({m})")
+    put("lmb:archiver_last_archived_date", "ARCHIVER_LAST_ARCHIVED_DATE", "max " + sm + "({m})")
+    put("lmb:archiver_failures:increase1h", "ARCHIVER_FAILURES_TOTAL", "sum by (instance) (increase({m}[1h]))")
+    put("lmb:archiver_conflicts:increase24h", "ARCHIVER_CONFLICTS_TOTAL", "sum " + sm + "(increase({m}[24h]))")
+    put("lmb:archiver_source_changed:increase1h", "ARCHIVER_SOURCE_CHANGED_TOTAL", "sum " + sm + "(increase({m}[1h]))")
+    put("lmb:archiver_uploaded_bytes:rate5m", "ARCHIVER_UPLOADED_BYTES_TOTAL", "sum by (instance) (rate({m}[5m]))")
+    put("lmb:purge_held_segments", "CLUSTER_PURGE_HELD_SEGMENTS", "max " + sm + "({m})")
+    put("lmb:log_purge_held_bytes", "CLUSTER_LOG_PURGE_HELD_BYTES", "max " + sm + "({m})")
+    # post-trade instances export the same dates (idempotent): max / sum over instances
+    put("lmb:posttrade_export_pending_days", "POSTTRADE_EXPORT_PENDING_DAYS", "max ({m})")
+    put("lmb:posttrade_export_last_date", "POSTTRADE_EXPORT_LAST_DATE", "max ({m})")
+    put("lmb:posttrade_export_failures:increase1h", "POSTTRADE_EXPORT_FAILURES_TOTAL", "sum (increase({m}[1h]))")
+    put("lmb:posttrade_export_conflicts:increase24h", "POSTTRADE_EXPORT_CONFLICTS_TOTAL", "sum (increase({m}[24h]))")
+    put("lmb:posttrade_store_purgeable_rows", "POSTTRADE_STORE_PURGEABLE_ROWS", "max ({m})")
+
+
+def archive_alerts(slo, recorded, alert):
+    """A conflict pages: a key in the write-once bucket holds other content and that unit's purge is held until an
+    operator decides. Everything else recovers by itself and is a warning (info for the purge being off)."""
+    alert("LmbArchiverBehind", "lmb:archiver_pending_units > 0 and on (instance) lmb:archiver_in_window == 1",
+          slo.get("ARCHIVER_PENDING_IN_WINDOW_FOR", "3h"), "warning",
+          "Archiver: shard {{ $labels.shard }} member {{ $labels.member }} has {{ $value }} closed unit(s) pending "
+          "inside the upload window for long (store slow or failing, a unit that cannot be read, a partial day "
+          "waiting for a peer); its purge stays held (runbook 4.11)",
+          ["lmb:archiver_pending_units", "lmb:archiver_in_window"])
+    alert("LmbArchiverDayNotArchived", "lmb:archiver_pending_units > 0 and on (instance) lmb:archiver_in_window == 0",
+          slo.get("ARCHIVER_PENDING_AFTER_WINDOW_FOR", "1h"), "warning",
+          "Archiver: the upload window closed with {{ $value }} closed unit(s) of shard {{ $labels.shard }} member "
+          "{{ $labels.member }} not archived (last archived date: lmb:archiver_last_archived_date); caught up next "
+          "window, nothing purged meanwhile (runbook 4.11)",
+          ["lmb:archiver_pending_units", "lmb:archiver_in_window"])
+    failing = "lmb:archiver_backoff_seconds > 0 and on (instance) lmb:archiver_in_window == 1"
+    if "lmb:archiver_failures:increase1h" in recorded:
+        failing = f"({failing}) or lmb:archiver_failures:increase1h > {slo.get('ARCHIVER_FAILURES_1H', '10')}"
+    alert("LmbArchiverFailing", failing, slo.get("ARCHIVER_BACKOFF_FOR", "30m"), "warning",
+          "Archiver {{ $labels.instance }} keeps failing on the object store (backoff, or many store errors in 1h): "
+          "endpoint, credentials, bucket or network (runbook 4.11)",
+          ["lmb:archiver_backoff_seconds", "lmb:archiver_in_window"])
+    alert("LmbArchiveConflict", "lmb:archiver_conflicts:increase24h > 0", "0m", "page",
+          "Archive CONFLICT on shard {{ $labels.shard }} member {{ $labels.member }}: an lmb-worm key holds other "
+          "content ({{ $value }} in 24h); the unit is not confirmed and its purge stays held. Inspect both objects "
+          "(runbook 4.11)", ["lmb:archiver_conflicts:increase24h"])
+    alert("LmbPurgeHeld", "lmb:purge_held_segments > 0 or lmb:log_purge_held_bytes > 0",
+          slo.get("PURGE_HELD_FOR", "24h"), "warning",
+          "Shard {{ $labels.shard }} member {{ $labels.member }}: retention or the Raft log purge has been held for a "
+          "day (lmb:purge_held_segments, lmb:log_purge_held_bytes): archived.log does not cover it, the disk grows "
+          "(runbook 4.11)", ["lmb:purge_held_segments", "lmb:log_purge_held_bytes"])
+    alert("LmbTradeExportBehind", "lmb:posttrade_export_pending_days > 0", slo.get("EXPORT_PENDING_FOR", "2h"), "warning",
+          "{{ $value }} trading date(s) over on every shard are not exported to lmb-exports yet (runbook 4.12)",
+          ["lmb:posttrade_export_pending_days"])
+    alert("LmbTradeExportFailing", "lmb:posttrade_export_failures:increase1h > 0", slo.get("EXPORT_FAILING_FOR", "30m"),
+          "warning", "{{ $value }} failed trade export passes in 1h (object store or database): later dates wait "
+          "(runbook 4.12)", ["lmb:posttrade_export_failures:increase1h"])
+    alert("LmbTradeExportConflict", "lmb:posttrade_export_conflicts:increase24h > 0", "0m", "warning",
+          "{{ $value }} trade file(s) in lmb-exports hold other content than the trade store: that date is not done "
+          "and its rows are never purged (runbook 4.12)", ["lmb:posttrade_export_conflicts:increase24h"])
+    alert("LmbTradeStorePurgeable", "lmb:posttrade_store_purgeable_rows > 0", "1h", "info",
+          "{{ $value }} trade store rows are exported and past retention but kept (purgeEnabled=false): the "
+          "database grows; turn the purge on once the exports are checked (runbook 4.12)",
+          ["lmb:posttrade_store_purgeable_rows"])
 
 
 def lost_days_alerts(slo, recorded, alert):
@@ -470,6 +550,7 @@ def alerts(slo, recorded, profile):
     alert("LmbControlPlaneLockHolders", "lmb:controlplane_lock_holders != 1", "1m", "page",
           "{{ $value }} control plane instances hold the scheduler lock (want exactly 1)", ["lmb:controlplane_lock_holders"])
     lost_days_alerts(slo, recorded, alert)
+    archive_alerts(slo, recorded, alert)
     rules.append({"alert": "LmbTargetDown", "expr": 'up{job=~"lmb-.*"} == 0', "for": slo.get("TARGET_DOWN_FOR", "1m"),
                   "labels": {"severity": "warning", "profile": profile},
                   "annotations": {"summary": "{{ $labels.job }} {{ $labels.instance }} is not answering /metrics",
@@ -550,6 +631,18 @@ def dashboard(recorded):
     ts("Post-trade sink lag", [("lmb:posttrade_sink_lag_events", "{{sink}} shard {{shard}}")], "short")
     ts("Ledger lag", [("lmb:ledger_lag_events", "shard {{shard}}")], "short")
     end_row()
+    row("S3 archive and trade files")
+    ts("Archiver pending units", [("lmb:archiver_pending_units", "shard {{shard}} m{{member}}")], "short", 8)
+    ts("Last archived date", [("lmb:archiver_last_archived_date", "shard {{shard}} m{{member}}")], "none", 8, "table")
+    ts("Archiver upload rate", [("lmb:archiver_uploaded_bytes:rate5m", "{{instance}}")], "Bps", 8)
+    ts("Archiver store errors (1h) and backoff", [("lmb:archiver_failures:increase1h", "errors {{instance}}"),
+                                                  ("lmb:archiver_backoff_seconds", "backoff s {{instance}}")], "short", 8)
+    ts("Purge held (event segments)", [("lmb:purge_held_segments", "shard {{shard}} m{{member}}")], "short", 8)
+    ts("Purge held (Raft log bytes)", [("lmb:log_purge_held_bytes", "shard {{shard}} m{{member}}")], "bytes", 8)
+    ts("Trade export pending days", [("lmb:posttrade_export_pending_days", "pending")], "short", 8)
+    ts("Trade export failures (1h)", [("lmb:posttrade_export_failures:increase1h", "failures")], "short", 8)
+    ts("Trade store purgeable rows", [("lmb:posttrade_store_purgeable_rows", "rows")], "short", 8)
+    end_row()
     row("Feeds, control plane, time")
     ts("Feed gap ratio", [("lmb:feed_gap_ratio:rate5m", "{{venue}}")], "percentunit")
     ts("Stale venues", [("lmb:feed_venue_stale", "{{venue}}")], "short")
@@ -609,6 +702,14 @@ def k8s_scrape():
                 {"source_labels": ["__meta_kubernetes_pod_label_lmb_io_shard"], "target_label": "shard"},
                 {"source_labels": ["__meta_kubernetes_pod_label_apps_kubernetes_io_pod_index"], "target_label": "member"},
                 {"source_labels": ["__meta_kubernetes_node_label_topology_kubernetes_io_zone"], "target_label": "zone"},
+                {"source_labels": ["__meta_kubernetes_pod_name"], "target_label": "pod"},
+            ],
+        }, {
+            # the S3 archiver sidecar of every member pod (deploy/k8s/render.py), on its container port archiver-metrics
+            "job_name": "lmb-archiver", "honor_labels": True,
+            "kubernetes_sd_configs": [{"role": "pod", "namespaces": {"names": ["lmb"]}}],
+            "relabel_configs": [
+                {"source_labels": ["__meta_kubernetes_pod_container_port_name"], "action": "keep", "regex": "archiver-metrics"},
                 {"source_labels": ["__meta_kubernetes_pod_name"], "target_label": "pod"},
             ],
         }],

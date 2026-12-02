@@ -78,6 +78,10 @@ public final class EventStore implements AutoCloseable
     private final List<EventIndex.Segment> pendingPurge = new ArrayList<>();
     private long nextRetentionNs;
     private volatile long purgedCount;
+    /** Member dir holding {@code archived.log} when the purge gate is on; null = purge what retention selects. */
+    private Path ledgerDir;
+    private volatile long heldSegments;
+    private long heldWarnedDayStart = -1;
     private final ByteBuffer entryBuffer = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 
     private AeronArchive archive;
@@ -264,6 +268,21 @@ public final class EventStore implements AutoCloseable
             TimeUnit.NANOSECONDS.toMicros(took));
     }
 
+    /**
+     * Turns the purge gate on ({@code lmb.cluster.purge.requireArchived}): retention purges only the oldest
+     * selected segments whose whole eventSeq range {@code <memberDir>/archived.log} covers.
+     */
+    public void requireArchived(final Path memberDir)
+    {
+        this.ledgerDir = memberDir;
+    }
+
+    /** Closed segments retention selected at its last pass that the ledger did not cover (kept). */
+    public long heldSegments()
+    {
+        return heldSegments;
+    }
+
     /** Total segments purged by retention since start (counted once segments.dat no longer lists them). */
     public long purgedCount()
     {
@@ -287,6 +306,33 @@ public final class EventStore implements AutoCloseable
      * the next pass. segments.dat keeps a segment until its recording is purged, so a crash in between
      * only means the segment is selected again after restart.
      */
+    /** Number of the selected oldest segments the ledger covers (all of them with the gate off). */
+    private int gate(final EventIndex.Segment[] all, final int selected)
+    {
+        if (ledgerDir == null || selected == 0)
+        {
+            heldSegments = 0;
+            return selected;
+        }
+        final ArchiveLedger ledger = ArchiveLedger.read(ledgerDir);
+        int covered = 0;
+        while (covered < selected && ledger.eventsCovered(all[covered].firstSeq(), all[covered].lastSeq()))
+        {
+            covered++;
+        }
+        heldSegments = selected - covered;
+        final long dayStart = index.latestDayStart();
+        if (covered < selected && dayStart != heldWarnedDayStart)
+        {
+            heldWarnedDayStart = dayStart;
+            LOG.warn("event retention held: {} closed segment(s) eventSeq {}..{} selected for purge are kept because " +
+                "{} does not cover eventSeq {}..{} (archiver behind or down; lmb.cluster.purge.requireArchived)",
+                selected - covered, all[covered].firstSeq(), all[selected - 1].lastSeq(),
+                ledgerDir.resolve(ArchiveLedger.FILE_NAME), all[covered].firstSeq(), all[covered].lastSeq());
+        }
+        return covered;
+    }
+
     int applyRetention(final long nowMs)
     {
         final EventIndex.Segment[] all = index.segments();
@@ -304,7 +350,8 @@ public final class EventStore implements AutoCloseable
         {
             dayStarts[i] = days[i].dayRolledSeq();
         }
-        final int hide = retention.purgeCount(stops, lastSeqs, closed, nowMs, retention.dayCutoffSeq(dayStarts, days.length));
+        final int selected = retention.purgeCount(stops, lastSeqs, closed, nowMs, retention.dayCutoffSeq(dayStarts, days.length));
+        final int hide = gate(all, selected);
         if (hide > 0)
         {
             index.removeOldest(hide);

@@ -69,6 +69,12 @@ public final class NodeMetrics implements AutoCloseable
             node::logBytesPurged, shard, member);
         gauge(registry, "lmb_cluster_log_purge_failures", "Failed log purge passes since start (retried)",
             node::logPurgeFailures, shard, member);
+        gauge(registry, "lmb_cluster_log_purge_held_bytes",
+            "Raft log and snapshot bytes the purge wanted to delete but archived.log does not cover",
+            node::logPurgeHeldBytes, shard, member);
+        gauge(registry, "lmb_cluster_purge_held_segments",
+            "Closed event segments retention selected but archived.log does not cover",
+            node::purgeHeldSegments, shard, member);
         gauge(registry, "lmb_cluster_log_behind_peers", "1 if this running member's log ends before the peers' logs start",
             () -> node.logBehindPeers() ? 1 : 0, shard, member);
         gauge(registry, "lmb_cluster_reseeded", "1 if this start re-seeded the member from the latest snapshot",

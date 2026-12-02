@@ -55,6 +55,9 @@ class PostTradeTest
         p.setProperty("lmb.posttrade.bindHost", "127.0.0.1");
         p.setProperty("lmb.posttrade.restartBackoffMs", "100");
         p.setProperty("lmb.posttrade.dropcopy.adminKey", "admin");
+        p.setProperty("lmb.posttrade.export.enabled", "true");
+        p.setProperty("lmb.posttrade.export.intervalMs", "100");
+        p.setProperty("lmb.s3.localDir", dataDir.resolve("s3").toString());
         return PostTradeConfig.load(Topology.of(p), 0);
     }
 
@@ -106,6 +109,8 @@ class PostTradeTest
         assertTrue(metrics.contains("lmb_posttrade_events_total{sink=\"surveillance\"}") ||
             metrics.contains("lmb_posttrade_events{sink=\"surveillance\"}"), metrics);
         assertTrue(metrics.contains("lmb_posttrade_dropcopy_sessions"), metrics);
+        assertTrue(metrics.contains("lmb_posttrade_export_pending_days 0"), metrics);
+        assertTrue(metrics.contains("lmb_posttrade_store_purgeable_rows 0"), metrics);
 
         venue.cross(0, 10_000, 2); // live, then a clean stop (SIGTERM path)
         TestVenue.await(() -> postTrade.runners().stream().allMatch(r -> r.lastEventSeq(0) == venue.venue.eventCount(0)),
@@ -123,5 +128,12 @@ class PostTradeTest
         assertEquals(venueCount(TradeDecoder.TEMPLATE_ID), query("SELECT COUNT(*) FROM pt_trade"));
         assertEquals(venueCount(TradeDecoder.TEMPLATE_ID) + venueCount(ExecutionReportDecoder.TEMPLATE_ID),
             Files.readAllLines(dataDir.resolve("posttrade/0/surveillance-00000000.jsonl")).size());
+
+        venue.roll(0, 20260105); // date 0 is over on both shards: exported by the running instance
+        venue.roll(1, 20260105);
+        start();
+        TestVenue.await(() -> Files.exists(dataDir.resolve("s3/lmb-exports/trades/00000000/tape.csv.gz")) &&
+            Files.exists(dataDir.resolve("s3/lmb-exports/trades/00000000/firm-100.csv.gz")), 20_000, "daily export");
+        stop();
     }
 }

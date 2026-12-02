@@ -30,6 +30,8 @@ Three entry points:
   driver. It reassembles fragmented messages and follows an active recording.
 * `SnapshotLoader`: restores the machine from the service snapshot recording, which has HEADER, CHUNK* and
   END messages (cluster.md section 7). It checks the chunk count, lastEventSeq and logPosition.
+  `load(List<byte[]> messages, logPosition, machine)` does the same from messages in memory: the archiver's
+  `ArchiveReplay` replays the S3 archive with it, `RaftLogDecoder` and `ReplayVerifier` (archiver.md, Read-back).
 * `OfflineVerifier`: `verify(memberDir, factory, Options) -> Report`.
 * `ShadowReplayer` / `ReplayerConfig` / `ReplayerMetrics`: the live verifier (see below).
 * `Backtest`: the backtester.

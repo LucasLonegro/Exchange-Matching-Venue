@@ -6,7 +6,7 @@
 
 Inputs: deploy/prod/site.json (shards, members, zones) and deploy/k8s/values-prod.json.
 Outputs (rendered/): 00-base.yaml (namespace, priority class, storage class, topology ConfigMap),
-10-shards.yaml (per shard: headless Service, StatefulSet, PodDisruptionBudget), 20-services.yaml
+10-shards.yaml (per shard: headless Service, StatefulSet with the archiver sidecar, PodDisruptionBudget), 20-services.yaml
 (gateways, market data, consolidators, control plane, access, post-trade, ledger, replayers, network
 policies), 30-dr-backup.yaml (for the DR region's cluster). Secrets are not rendered; create them with your
 secret manager:
@@ -14,7 +14,8 @@ secret manager:
                        ledger-db-password, access-db-url, access-db-user, access-db-password,
                        access-service-token (gateways and post-trade read the access directory with it),
                        controlplane-service-token (gateways, post-trade and consolidators read the symbol
-                       directory, GET /internal/v1/symbols, with it)
+                       directory, GET /internal/v1/symbols, with it), s3-access-key, s3-secret-key
+                       (optional: archiver sidecars and post-trade; without them the AWS SDK default chain)
   lmb-operators        controlplane, access: one `<name> <sha256 of token>` line per operator
   lmb-gateway-tls      tls.crt, tls.key (type kubernetes.io/tls; the key in PKCS#8, e.g. cert-manager
                        privateKey.encoding: PKCS8): gRPC TLS in the gateway, FIX TLS in its Envoy sidecar
@@ -92,6 +93,12 @@ def topology(site, v):
     lines += ["lmb.posttrade.dropCopyFixPort=9800", "lmb.posttrade.metricsPort=9810", "lmb.ledger.metricsPort=9820",
               "lmb.replayer.metricsPort=9900",
               "lmb.feedsim.instances=0"]
+    # S3 archive (docs/operations.md 4.11, 4.12): members purge only what their archiver sidecar confirmed in
+    # lmb-worm; the trade store exports daily files to lmb-exports and keeps every row (purge off)
+    lines += ["lmb.cluster.purge.requireArchived=true", "lmb.archiver.bucket=lmb-worm",
+              f"lmb.archiver.window={v['archiver']['window']}", "lmb.archiver.zone=Europe/Paris",
+              "lmb.posttrade.export.enabled=true", "lmb.posttrade.export.bucket=lmb-exports",
+              "lmb.posttrade.tradestore.retentionDays=30", "lmb.posttrade.tradestore.purgeEnabled=false"]
     return "\n".join(lines) + "\n"
 
 
@@ -199,6 +206,37 @@ def lmb_container(v, service, cfg, env, metrics_port, ports, mounts, huge=None, 
     return c
 
 
+def member_dir(s, m):
+    return f"/var/lib/lmb/cluster-node/shard-{s}-member-{m}"
+
+
+def archiver_sidecar(v, s, bp):
+    """The S3 archiver (docs/modules/archiver.md) as a second container of the member pod. It appends archived.log in
+    the member's own directory, so it needs the member's volume read-write (not read-only), and a local PV is shared
+    only by pods on the same node: a sidecar follows the member wherever it is scheduled, and a crash restarts the
+    sidecar only. The member directory is named explicitly (pod index), so a start before the member created it
+    works. Metrics on basePort + 10 (host network: members of two shards may share a node). No readiness probe: an
+    archiver down must not make the member unready (PodDisruptionBudget)."""
+    a = v["archiver"]
+    port = bp + 10
+    env = {"LMB_INSTANCE_ID": "0", "LMB_GC": "g1", "LMB_ARCHIVER_METRICSPORT": str(port),
+           "LMB_S3_REGION": a["s3Region"], "LMB_S3_ENDPOINT": a.get("s3Endpoint", ""),
+           "LMB_S3_PATHSTYLE": "true" if a.get("s3PathStyle") else "false"}
+    c = lmb_container(v, "archiver", a, env, port, [("archiver-metrics", port, "TCP")],
+                      [{"name": "data", "mountPath": "/var/lib/lmb"}], external_driver=False, ready=False)
+    c["env"].insert(0, {"name": "LMB_POD_INDEX", "valueFrom": {"fieldRef": {
+        "fieldPath": "metadata.labels['apps.kubernetes.io/pod-index']"}}})
+    c["env"].append({"name": "LMB_ARCHIVER_MEMBERDIRS", "value": member_dir(s, "$(LMB_POD_INDEX)")})
+    c["env"] += s3_secret_env(v)
+    return c
+
+
+def s3_secret_env(v):
+    """S3 keys from the secret, optional: without them the AWS SDK default chain (IRSA, pod identity)."""
+    return [{"name": k, "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": key, "optional": True}}}
+            for k, key in (("LMB_S3_ACCESSKEY", "s3-access-key"), ("LMB_S3_SECRETKEY", "s3-secret-key"))]
+
+
 def statefulset(v, name, component, replicas, pod_labels, spec, svc_name, pvc=None, metrics_port=None, parallel=True):
     ss = {
         "apiVersion": "apps/v1", "kind": "StatefulSet",
@@ -269,7 +307,8 @@ def shard_docs(site, v):
                               {"name": "hugepages", "mountPath": "/hugepages"}], huge=n["hugepages2Mi"])
         vols = [{"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": n["shmSize"]}},
                 {"name": "hugepages", "emptyDir": {"medium": "HugePages"}}]
-        spec = pod_spec(v, "node", n, [node], init=[aeronmd_sidecar(v, n["driverCpu"], n["driverMemory"], "node")],
+        arch = archiver_sidecar(v, s, bp)
+        spec = pod_spec(v, "node", n, [node, arch], init=[aeronmd_sidecar(v, n["driverCpu"], n["driverMemory"], "node")],
                         extra_volumes=vols, anti_affinity_labels=sel, spread_labels=sel)
         name = f"lmb-shard-{s}"
         docs.append(headless(v, name, sel, ports))
@@ -280,6 +319,9 @@ def shard_docs(site, v):
                 mspec.pop("topologySpreadConstraints", None)
                 mspec["nodeSelector"]["topology.kubernetes.io/zone"] = site["primary"]["zones"][m]
                 mspec["containers"][0]["env"].append({"name": "LMB_MEMBER_ID", "value": str(m)})
+                for e in mspec["containers"][1]["env"]:
+                    if e["name"] == "LMB_ARCHIVER_MEMBERDIRS":
+                        e["value"] = member_dir(s, str(m))
                 docs.append(statefulset(v, f"{name}-m{m}", "node", 1, msel, mspec, name, (n["storage"], v["storageClass"]), mport))
         else:
             docs.append(statefulset(v, name, "node", members, sel, spec, name, (n["storage"], v["storageClass"]), mport))
@@ -342,6 +384,11 @@ def service_docs(site, v):
                                         ("LMB_LEDGER_DB_PASSWORD", "ledger-db-password"))]
         if comp == "replayer":
             c["env"].append({"name": "LMB_REPLAYER_METRICSPORT", "value": "9900"})
+        if comp == "posttrade":  # daily trade files to lmb-exports
+            a = v["archiver"]
+            c["env"] += [{"name": "LMB_S3_REGION", "value": a["s3Region"]},
+                         {"name": "LMB_S3_ENDPOINT", "value": a.get("s3Endpoint", "")},
+                         {"name": "LMB_S3_PATHSTYLE", "value": "true" if a.get("s3PathStyle") else "false"}] + s3_secret_env(v)
         vols = [{"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "2Gi"}}] + extra_vols
         if not cfg.get("storage"):
             vols.append({"name": "scratch", "emptyDir": {"sizeLimit": "50Gi"}})

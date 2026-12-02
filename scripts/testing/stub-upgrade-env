@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # JVM-free stand-ins for what scripts/lmb-upgrade drives, used by scripts/testing/test-lmb-upgrade:
-#   stub-upgrade-env systemctl restart lmb@<instance>.service   (LMB_UPGRADE_SYSTEMCTL)
+#   stub-upgrade-env systemctl restart lmb@<instance>.service   (LMB_UPGRADE_SYSTEMCTL; logged as <instance>; a
+#                                     unit of its own, e.g. lmb-archiver.service, is logged as it was named)
 #   stub-upgrade-env wait-ready <instance> <timeout>            (LMB_UPGRADE_WAIT_READY)
 #   stub-upgrade-env verify <memberDir> --from-snapshot --shard S   (LMB_UPGRADE_VERIFY)
 # A shard member's metrics endpoint is the file $STUB_ROOT/metrics/S-M.prom (LMB_UPGRADE_METRICS_URL=file://...).
@@ -19,7 +20,7 @@ setm() { sed -i "s/^$2 .*/$2 $3/" "$1"; }
 getm() { awk -v n="$2" '$1 == n { print $2 }' "$1" 2>/dev/null; }
 case "${1:?}" in
   systemctl)
-    inst="${3#lmb@}"; inst="${inst%.service}"; rel="$(readlink -f "${STUB_LINK:-/nonexistent}")"
+    inst="$3"; [[ "$inst" == lmb@* ]] && { inst="${inst#lmb@}"; inst="${inst%.service}"; }; rel="$(readlink -f "${STUB_LINK:-/nonexistent}")"
     role=""; f=""
     if [[ "$inst" =~ ^node-([0-9]+)-([0-9]+)$ ]]; then
       s="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"; f="$root/metrics/$s-$m.prom"; role="$(getm "$f" lmb_cluster_role)"

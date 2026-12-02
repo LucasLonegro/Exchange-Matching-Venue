@@ -389,6 +389,201 @@ scrape_configs:
           - "ledger-az-a-01.p.lmb.internal:9820"
         labels:
           instance_id: "0"
+  - job_name: "lmb-archiver"
+    honor_labels: true
+    static_configs:
+      - targets:
+          - "mx-az-a-01.p.lmb.internal:9830"
+        labels:
+          archiver: "0"
+      - targets:
+          - "mx-az-a-02.p.lmb.internal:9830"
+        labels:
+          archiver: "1"
+      - targets:
+          - "mx-az-a-03.p.lmb.internal:9830"
+        labels:
+          archiver: "2"
+      - targets:
+          - "mx-az-a-04.p.lmb.internal:9830"
+        labels:
+          archiver: "3"
+      - targets:
+          - "mx-az-a-05.p.lmb.internal:9830"
+        labels:
+          archiver: "4"
+      - targets:
+          - "mx-az-a-06.p.lmb.internal:9830"
+        labels:
+          archiver: "5"
+      - targets:
+          - "mx-az-a-07.p.lmb.internal:9830"
+        labels:
+          archiver: "6"
+      - targets:
+          - "mx-az-a-08.p.lmb.internal:9830"
+        labels:
+          archiver: "7"
+      - targets:
+          - "mx-az-a-09.p.lmb.internal:9830"
+        labels:
+          archiver: "8"
+      - targets:
+          - "mx-az-a-10.p.lmb.internal:9830"
+        labels:
+          archiver: "9"
+      - targets:
+          - "mx-az-a-11.p.lmb.internal:9830"
+        labels:
+          archiver: "10"
+      - targets:
+          - "mx-az-a-12.p.lmb.internal:9830"
+        labels:
+          archiver: "11"
+      - targets:
+          - "mx-az-a-13.p.lmb.internal:9830"
+        labels:
+          archiver: "12"
+      - targets:
+          - "mx-az-a-14.p.lmb.internal:9830"
+        labels:
+          archiver: "13"
+      - targets:
+          - "mx-az-a-15.p.lmb.internal:9830"
+        labels:
+          archiver: "14"
+      - targets:
+          - "mx-az-a-16.p.lmb.internal:9830"
+        labels:
+          archiver: "15"
+      - targets:
+          - "mx-az-b-01.p.lmb.internal:9830"
+        labels:
+          archiver: "16"
+      - targets:
+          - "mx-az-b-02.p.lmb.internal:9830"
+        labels:
+          archiver: "17"
+      - targets:
+          - "mx-az-b-03.p.lmb.internal:9830"
+        labels:
+          archiver: "18"
+      - targets:
+          - "mx-az-b-04.p.lmb.internal:9830"
+        labels:
+          archiver: "19"
+      - targets:
+          - "mx-az-b-05.p.lmb.internal:9830"
+        labels:
+          archiver: "20"
+      - targets:
+          - "mx-az-b-06.p.lmb.internal:9830"
+        labels:
+          archiver: "21"
+      - targets:
+          - "mx-az-b-07.p.lmb.internal:9830"
+        labels:
+          archiver: "22"
+      - targets:
+          - "mx-az-b-08.p.lmb.internal:9830"
+        labels:
+          archiver: "23"
+      - targets:
+          - "mx-az-b-09.p.lmb.internal:9830"
+        labels:
+          archiver: "24"
+      - targets:
+          - "mx-az-b-10.p.lmb.internal:9830"
+        labels:
+          archiver: "25"
+      - targets:
+          - "mx-az-b-11.p.lmb.internal:9830"
+        labels:
+          archiver: "26"
+      - targets:
+          - "mx-az-b-12.p.lmb.internal:9830"
+        labels:
+          archiver: "27"
+      - targets:
+          - "mx-az-b-13.p.lmb.internal:9830"
+        labels:
+          archiver: "28"
+      - targets:
+          - "mx-az-b-14.p.lmb.internal:9830"
+        labels:
+          archiver: "29"
+      - targets:
+          - "mx-az-b-15.p.lmb.internal:9830"
+        labels:
+          archiver: "30"
+      - targets:
+          - "mx-az-b-16.p.lmb.internal:9830"
+        labels:
+          archiver: "31"
+      - targets:
+          - "mx-az-c-01.p.lmb.internal:9830"
+        labels:
+          archiver: "32"
+      - targets:
+          - "mx-az-c-02.p.lmb.internal:9830"
+        labels:
+          archiver: "33"
+      - targets:
+          - "mx-az-c-03.p.lmb.internal:9830"
+        labels:
+          archiver: "34"
+      - targets:
+          - "mx-az-c-04.p.lmb.internal:9830"
+        labels:
+          archiver: "35"
+      - targets:
+          - "mx-az-c-05.p.lmb.internal:9830"
+        labels:
+          archiver: "36"
+      - targets:
+          - "mx-az-c-06.p.lmb.internal:9830"
+        labels:
+          archiver: "37"
+      - targets:
+          - "mx-az-c-07.p.lmb.internal:9830"
+        labels:
+          archiver: "38"
+      - targets:
+          - "mx-az-c-08.p.lmb.internal:9830"
+        labels:
+          archiver: "39"
+      - targets:
+          - "mx-az-c-09.p.lmb.internal:9830"
+        labels:
+          archiver: "40"
+      - targets:
+          - "mx-az-c-10.p.lmb.internal:9830"
+        labels:
+          archiver: "41"
+      - targets:
+          - "mx-az-c-11.p.lmb.internal:9830"
+        labels:
+          archiver: "42"
+      - targets:
+          - "mx-az-c-12.p.lmb.internal:9830"
+        labels:
+          archiver: "43"
+      - targets:
+          - "mx-az-c-13.p.lmb.internal:9830"
+        labels:
+          archiver: "44"
+      - targets:
+          - "mx-az-c-14.p.lmb.internal:9830"
+        labels:
+          archiver: "45"
+      - targets:
+          - "mx-az-c-15.p.lmb.internal:9830"
+        labels:
+          archiver: "46"
+      - targets:
+          - "mx-az-c-16.p.lmb.internal:9830"
+        labels:
+          archiver: "47"
   - job_name: "lmb-replayer"
     honor_labels: true
     static_configs:

@@ -32,6 +32,7 @@ cluster-node (`io.lmb.cluster`)
 | `ClusterNode` | Assembles driver, Archive, ConsensusModule, container, `EventStore`, `EventStreamServer`, periodic and day-roll snapshot triggers, log purger, log-behind watchdog. `role()`, `commitPosition()`, `snapshotCount()`, `triggerSnapshot()`. |
 | `DayRollSnapshotTrigger`, `DaySnapshots` | Leader snapshots after each advancing day roll; `<memberDir>/day-snapshots.txt` lists the day snapshots (section 7). |
 | `LogPurger` | Raft log retention `lmb.cluster.log.retainDays` (section 7). |
+| `ArchiveLedger` | `<memberDir>/archived.log`: what the archiver confirmed in the bucket; gates both purges (5.4, 7). |
 | `LogSeeder` | Start-up re-seed of a member whose log ends before the peers' purged logs start; check used by the watchdog. |
 | `ShardClusteredService` | `ClusteredService` around the machine: commands, timers, snapshots (HEADER/CHUNK*/END). |
 | `EventStore`, `EventIndex` | Writes the event recording, its index and the day index; rolls segments at day start (section 5). |
@@ -91,6 +92,7 @@ Defaults are the local profile.
 | `lmb.events.retention.maxAgeSec` | 0 | Delete closed segments older than this (0 = unlimited). |
 | `lmb.events.retention.days` | 0 | Keep the closed segments of the last N trading days (0 = unlimited); see 5.4. |
 | `lmb.events.retention.intervalSec` | 60 | How often retention runs. |
+| `lmb.cluster.purge.requireArchived` | true | Event retention and the log purge delete only what `archived.log` covers (5.4, 7); false = as configured (tests and the soak without an archiver). |
 
 ### Backup (`ClusterBackupMain`)
 
@@ -229,6 +231,14 @@ Archive recording is purged (retried while a replay holds it) and the index file
 before the new first seq - 1 leave `days.dat`. Afterwards the member's first available eventSeq moves
 forward and requests for older events get `TOO_OLD`.
 
+Purge gate (`lmb.cluster.purge.requireArchived`, default true): of the segments selected, only the oldest
+prefix whose whole eventSeq range `<memberDir>/archived.log` covers (`ArchiveLedger.eventsCovered`, union of
+`events` lines) is purged; the rest stays served. The ledger is written by the archiver (another process) and
+re-read at every pass, so its new lines release the purge without a restart. A last line without `\n` is
+ignored, malformed lines are skipped (WARN once), a missing or unreadable file is empty. Held segments:
+`lmb_cluster_purge_held_segments` (last pass) and one WARN per day start naming the range and the ledger.
+The gate never fails the member: nothing archived = nothing purged.
+
 Metrics: `lmb_cluster_first_event_seq` (first retained), `lmb_cluster_day_start_seq`,
 `lmb_cluster_trading_date`, `lmb_cluster_retained_days`, `lmb_cluster_event_segments`,
 `lmb_cluster_segment_rolls`, `lmb_cluster_segment_roll_ns`.
@@ -343,6 +353,12 @@ try (RaftLogReader log = RaftLogReader.open(memberDir))   // dir containing clus
   while a replay is active (a follower or backup catching up): counted as a failure, retried every
   `purgeIntervalSec`. `recording.log` entries of purged snapshots stay (Aeron only loads the latest);
   `RaftLogReader` drops snapshots and terms whose recording is gone and reports `startPosition() > 0`.
+  Purge gate (`purge.requireArchived`, default true; `archived.log` re-read every pass): a term recording's
+  start moves only up to `raftCoveredUpTo(its start)` (contiguous union of `raft` lines; a gap stops it),
+  still rounded down to a whole segment; a snapshot recording older than keep goes only if the ledger has
+  `snapshot <its log position>` when it is a day snapshot (in `day-snapshots.txt`); a periodic or manual snapshot
+  needs no line of its own, only `raftCoveredUpTo(its position) >= keep` (rebuilt from the archived day snapshot and log). Held bytes: `lmb_cluster_log_purge_held_bytes` (last pass); one WARN per
+  day snapshot listing the held log ranges and snapshot recordings.
 * Re-seed (`LogSeeder`, start-up, members > 1): Aeron cannot catch up a member whose log ends before
   the leader's log start (replay and replication fail with INVALID_POSITION forever). Before the CM
   starts the member probes the peers' archives (newest log recording's start); if the highest start is
@@ -366,7 +382,7 @@ try (RaftLogReader log = RaftLogReader.open(memberDir))   // dir containing clus
 
 Metrics (`lmb_cluster_*`): `day_roll_date`, `day_snapshot_date`, `day_snapshot_timestamp_ms`,
 `day_snapshots_missed`, `day_snapshot_failures`, `log_start_position`, `log_bytes_purged`,
-`log_purge_failures`, `reseeded`, `log_behind_peers`.
+`log_purge_failures`, `log_purge_held_bytes`, `purge_held_segments`, `reseeded`, `log_behind_peers`.
 
 Aeron's error handler (member and backup): an `AeronException` of category WARN (an `AeronEvent` /
 `ArchiveEvent` such as "onPublicationError ... failed to send response" or "controlSessionId=...
@@ -376,7 +392,11 @@ Tests: `LogRetentionTest` (once per roll, rejected roll, restart, catch-up after
 retainDays=1 single member moves the log start and restarts; three members: a follower away across two
 rolls re-seeds, the watchdog flags a running member behind, an empty-disk member re-seeds, the two
 re-seeded members carry the shard without the old leader; a backup down while the log was purged restarts on
-fresh directories), replayer `PurgedLogVerifyTest`.
+fresh directories), replayer `PurgedLogVerifyTest` (all with the purge gate off); `PurgeGateTest` (no ledger:
+nothing purged, held metrics; oldest day archived: exactly that prefix goes, its snapshot without a `snapshot`
+line stays; a raft gap stops the purge; the archiver catching up releases it to the ungated result; a manual snapshot stays until the
+raft log up to keep is archived, then goes without a `snapshot` line);
+`ArchiveLedgerTest`.
 
 ## 8. Running by hand
 
@@ -415,3 +435,8 @@ Tests: `./mvnw -q -pl cluster-node test`, `./mvnw -q -pl cluster-client test`.
   election the client may rehome to a stale leader id once.
 * Event index files are not fsynced (validated on start).
 * Raft-log reader: no snapshot loading helper; open-term commit position is not known offline.
+* Purge gate: a gated member purges only what the archiver of its host confirmed (every profile runs one,
+  operations.md 4.11); while it is stopped or failing the member purges nothing and its disk grows (held metrics).
+  With the archiver running the disk stays flat (archiver `ArchiveEndToEndTest`, a re-seeded member included). Snapshots the archiver does not list (periodic `snapshotIntervalSec` or manual ones) are never
+  purged. Raft coverage must start at or before the member's log recording start (a re-seeded member's
+  log starts at a segment base, not at a day snapshot): otherwise its log is held for good.

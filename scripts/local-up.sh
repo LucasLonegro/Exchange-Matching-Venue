@@ -4,7 +4,7 @@
 #   scripts/local-up.sh                  2 shards x 2 members, 2 gateways, 2 MD publishers (A/B),
 #                                        2 control planes (no NBBO consolidators or feed simulator:
 #                                        the venue sets its own reference prices), post-trade, the ledger,
-#                                        1 shadow replayer per shard
+#                                        1 shadow replayer per shard, 1 archiver (closed days to the bucket)
 #   scripts/local-up.sh --minimal        1 shard x 1 member and one of everything, no post-trade or ledger
 #   scripts/local-up.sh --members 3      3 members per shard (survives a leader kill: kill-leader.sh)
 #   scripts/local-up.sh --dry-run        print the exact commands, start nothing
@@ -12,7 +12,7 @@
 #
 # Start order: shard nodes -> wait for a leader per shard -> control plane -> access service -> seed
 # (scripts/local-seed: symbols, risk accounts, teams and their keys, through the APIs) -> consolidators and
-# feed simulator -> market data -> gateways -> post-trade -> ledger -> replayers. Each process must print
+# feed simulator -> market data -> gateways -> post-trade -> ledger -> replayers -> archiver. Each process must print
 # "LMB_READY <service> <instance>" within the tier timeout; otherwise the run is torn down (unless
 # --keep-on-failure) and the tail of the failing log is printed.
 #
@@ -27,7 +27,12 @@
 #   --heap <target>=256m              max heap
 # The env files are sourced by bash with `set -a`. Besides any LMB_<KEY> config they may set
 # LMB_HEAP, LMB_JAVA_OPTS (JVM flags; append to it), LMB_COMMON_ARGS / LMB_EXTRA_ARGS (-D arguments).
-# Service names: node gateway marketdata consolidator feedsim controlplane access posttrade ledger replayer.
+# Service names: node gateway marketdata consolidator feedsim controlplane access posttrade ledger replayer archiver.
+#
+# S3 archive (docs/operations.md 4.11): the archiver uploads each closed trading day of every member to bucket
+# lmb-worm and post-trade writes the daily trade files to lmb-exports. Lite (default): both buckets are directories
+# under $LMB_DATA/s3 (lmb.s3.localDir). --full: MinIO of the compose file (deploy/local/full.env). The members keep
+# lmb.cluster.purge.requireArchived=true: retention deletes only what the archiver confirmed (--no-archiver: nothing).
 set -euo pipefail
 # shellcheck source=lib/local-common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/local-common.sh"
@@ -37,6 +42,7 @@ Options:
   --shards N --members N --gateways N --md N --consolidators N --controlplanes N
   --minimal               1 shard x 1 member, one instance of each service, no post-trade or ledger
   --no-posttrade --no-ledger --no-replayer --no-marketdata --no-gateways
+  --no-archiver           no archiver (event retention then purges nothing: the purge waits for the bucket)
   --no-seed               do not run scripts/local-seed (symbols, firms, teams and keys come only from you)
   --consolidators N --with-feedsim   also run NBBO consolidators and the feed simulator (legacy, external-market mode)
   --skip <name|service>   do not start it (repeatable)
@@ -61,7 +67,7 @@ EOF
 # ---- arguments ---------------------------------------------------------------------------------------
 BASE_TOPO="$LMB_ROOT/deploy/local/topology.properties"
 SHARDS=""; MEMBERS=""; GATEWAYS=""; MDS=""; CONS=""; CPS=""
-WITH_POSTTRADE=1; WITH_LEDGER=1; WITH_REPLAYER=1; WITH_FEEDSIM=0; SEED=1
+WITH_POSTTRADE=1; WITH_LEDGER=1; WITH_REPLAYER=1; WITH_FEEDSIM=0; WITH_ARCHIVER=1; SEED=1
 FULL=0; DRY_RUN=0; FORCE=0; KEEP_ON_FAILURE=0; STRICT_LEADERS=0
 TIER_TIMEOUT=120; LEADER_TIMEOUT=60
 RESTART=""
@@ -81,6 +87,7 @@ while [ $# -gt 0 ]; do
     --minimal)        SHARDS=1; MEMBERS=1; GATEWAYS=1; MDS=1; CONS=0; CPS=1; WITH_POSTTRADE=0; WITH_LEDGER=0 ;;
     --no-posttrade)   WITH_POSTTRADE=0 ;;
     --no-ledger)      WITH_LEDGER=0 ;;
+    --no-archiver)    WITH_ARCHIVER=0 ;;
     --no-seed)        SEED=0 ;;
     --no-replayer|--no-replayers) WITH_REPLAYER=0 ;;
     --no-feedsim)     WITH_FEEDSIM=0 ;;
@@ -220,6 +227,8 @@ if [ "$WITH_REPLAYER" -eq 1 ]; then
       "-Dlmb.replayer.metricsPort=$((RBASE + s))"
   done
 fi
+# last: nothing depends on it; it reads the members' files of this host (lmb.archiver.memberDirs empty = all found)
+[ "$WITH_ARCHIVER" -eq 1 ] && plan archiver archiver-0 archiver "-Dlmb.instance.id=0"
 [ "${#PLAN[@]}" -gt 0 ] || die "nothing to start"
 plan_names() { local e; for e in "${PLAN[@]}"; do set -- $e; echo "$2"; done; }
 
@@ -254,6 +263,14 @@ generate_run_config() {
     echo "lmb.posttrade.access.url=$url"
     echo "# the keys scripts/local-seed issued, for the tools (SmokeTestMain, LoadGeneratorMain)"
     echo "lmb.tools.credentials=$LMB_DATA/credentials.json"
+    echo "# S3 archive: daily trade files (lmb-exports); the archiver's bucket is lmb-worm (its default)"
+    echo "lmb.posttrade.export.enabled=true"
+    if [ "$FULL" -eq 1 ]; then
+      echo "# --full: MinIO of deploy/local/docker-compose.yml (lmb.s3.* in deploy/local/full.env)"
+    else
+      echo "# lite: both buckets are directories <localDir>/<bucket> (FileObjectStore)"
+      echo "lmb.s3.localDir=$LMB_DATA/s3"
+    fi
   } > "$out/topology.properties"
 }
 
@@ -568,6 +585,11 @@ for name in $(started_names); do
                     log "    $name  admin REST http://$(host_of "$name"):$(topo_get "lmb.controlplane.$i.restPort" $((9700 + i)))/" ;;
     posttrade-*)    log "    $name  FIX drop copy 127.0.0.1:$(topo_get lmb.posttrade.dropCopyFixPort 9800)" ;;
     ledger-*)       log "    $name  daily statements in $LMB_DATA/ledger/${name#ledger-}/statements" ;;
+    archiver-*)     if [ "$FULL" -eq 1 ]; then
+                      log "    $name  closed days to MinIO bucket lmb-worm (console http://127.0.0.1:9003), trade files to lmb-exports"
+                    else
+                      log "    $name  closed days to $LMB_DATA/s3/lmb-worm, trade files to $LMB_DATA/s3/lmb-exports"
+                    fi ;;
     access-*)       i="${name#access-}"
                     log "    $name  teams and keys http://127.0.0.1:$(( $(topo_get lmb.access.adminPort 9750) + i ))/api/firms  (scripts/lmb-team)" ;;
   esac

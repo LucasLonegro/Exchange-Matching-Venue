@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>io.lmb</groupId>
+    <artifactId>lmb-venue</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+  </parent>
+  <artifactId>lmb-archiver</artifactId>
+  <name>LMB archiver: closed trading days of the cluster members to the S3 archive</name>
+
+  <dependencies>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-common</artifactId></dependency>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-schemas</artifactId></dependency>
+    <!-- ArchiveLedger and the event index layout -->
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-cluster-node</artifactId></dependency>
+    <!-- ArchiveFiles: offline, read-only access to the members' Archive recordings -->
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-replayer</artifactId></dependency>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-objectstore</artifactId></dependency>
+    <dependency><groupId>org.agrona</groupId><artifactId>agrona</artifactId></dependency>
+    <dependency><groupId>io.prometheus</groupId><artifactId>prometheus-metrics-core</artifactId></dependency>
+    <dependency><groupId>io.prometheus</groupId><artifactId>prometheus-metrics-exporter-httpserver</artifactId></dependency>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-cluster-client</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>io.lmb</groupId><artifactId>lmb-matcher-core</artifactId><scope>test</scope></dependency>
+  </dependencies>
+</project>

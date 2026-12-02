@@ -74,6 +74,7 @@ final class TestShard implements AutoCloseable
         c.snapshotTermLength = segmentLength;
         c.archiveSegmentLength = segmentLength;
         c.logRetainDays = logRetainDays;
+        c.purgeRequireArchived = false; // no archiver in the replayer tests: purge as configured
         c.logPurgeIntervalNs = TimeUnit.MILLISECONDS.toNanos(500);
         c.leaderHeartbeatIntervalNs = TimeUnit.MILLISECONDS.toNanos(100);
         c.leaderHeartbeatTimeoutNs = TimeUnit.MILLISECONDS.toNanos(1500);

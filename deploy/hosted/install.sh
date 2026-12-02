@@ -10,8 +10,9 @@ RUN=; [ "${1:-}" = --dry-run ] && RUN=echo
 
 # Instances of lmb@.service (members first; the drop-ins order the rest).
 INSTANCES="node-0-0 node-0-1 node-0-2 access-0 controlplane-0 gateway-0 marketdata-0 ledger-0 posttrade-0"
-# Shared units reused from bare metal (PTP and thread pinning are not part of this profile).
-BAREMETAL_UNITS="lmb@.service lmb-aeronmd@.service lmb.target lmb-fix-tls.service"
+# Shared units reused from bare metal (PTP and thread pinning are not part of this profile). lmb-archiver.service is
+# not an lmb@ instance (no Aeron driver); its drop-in orders it after the members.
+BAREMETAL_UNITS="lmb@.service lmb-aeronmd@.service lmb.target lmb-fix-tls.service lmb-archiver.service"
 TIMERS="lmb-hosted-fix-reset lmb-hosted-pgdump lmb-hosted-prune lmb-hosted-calendar-check lmb-hosted-revive"
 
 $RUN id lmb >/dev/null 2>&1 || $RUN useradd --system --home-dir /var/lib/lmb --shell /usr/sbin/nologin lmb
@@ -21,6 +22,8 @@ $RUN install -d -o postgres -g postgres -m 0700 /var/backups/lmb
 $RUN install -m 0640 -o root -g lmb "$HERE/topology-hosted.properties" /etc/lmb/topology.properties
 $RUN install -m 0640 -o root -g lmb "$HERE/etc/lmb.env" /etc/lmb/lmb.env
 $RUN install -m 0640 -o root -g lmb "$HERE/etc/aeronmd/common.env" /etc/lmb/aeronmd/common.env
+# S3 endpoint: installed once, then edited on the VM (never overwritten).
+[ -e /etc/lmb/s3.env ] || $RUN install -m 0640 -o root -g lmb "$HERE/etc/s3.env" /etc/lmb/s3.env
 $RUN install -D -m 0644 "$HERE/etc/journald-lmb.conf" /etc/systemd/journald.conf.d/lmb.conf
 $RUN install -m 0644 "$HERE/etc/logrotate-lmb" /etc/logrotate.d/lmb
 
@@ -35,6 +38,18 @@ $RUN systemctl daemon-reload
 $RUN systemctl restart systemd-journald
 
 for i in $INSTANCES; do $RUN systemctl enable "lmb@$i.service"; done
-$RUN systemctl enable lmb.target lmb-fix-tls.service
+$RUN systemctl enable lmb.target lmb-fix-tls.service lmb-archiver.service
 for t in $TIMERS; do $RUN systemctl enable --now "$t.timer"; done
+# The bucket must be off this VM (the members purge only what it holds): warn on a local or missing endpoint.
+s3=/etc/lmb/s3.env; [ -e "$s3" ] || s3="$HERE/etc/s3.env"
+endpoint="$(sed -n 's/^LMB_S3_ENDPOINT=//p' "$s3" | tail -1)"
+case "$endpoint" in
+  "") echo "WARNING: LMB_S3_ENDPOINT unset in $s3 (AWS default for the region); set it explicitly" >&2 ;;
+  *://localhost*|*://127.*|*://\[::1\]*|*://0.0.0.0*|*://"$(hostname)"*|*://"$(hostname -f 2>/dev/null)"*)
+      echo "WARNING: LMB_S3_ENDPOINT=$endpoint is this VM; the archive must be off it (docs/operations.md 2.5)" >&2 ;;
+esac
+for f in archiver posttrade; do
+  [ -n "$RUN" ] || grep -qs '^LMB_S3_SECRETKEY=.' "/etc/lmb/$f.env" ||
+    echo "WARNING: no LMB_S3_ACCESSKEY/LMB_S3_SECRETKEY in /etc/lmb/$f.env (etc/secrets.env.example)" >&2
+done
 echo "installed; create the secrets (deploy/hosted/etc/secrets.env.example), then: systemctl start lmb.target"

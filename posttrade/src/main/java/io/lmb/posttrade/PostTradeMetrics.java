@@ -22,6 +22,13 @@ public final class PostTradeMetrics
     public final AtomicLong fillsStored = new AtomicLong();
     public final AtomicLong storeCommits = new AtomicLong();
     public final AtomicLong storeGaps = new AtomicLong();
+    public final AtomicLong exportFailures = new AtomicLong();
+    public final AtomicLong exportConflicts = new AtomicLong();
+    public final AtomicLong exportFiles = new AtomicLong();
+    public final AtomicLong exportLastDate = new AtomicLong();
+    public final AtomicLong exportPendingDays = new AtomicLong();
+    public final AtomicLong storePurgedRows = new AtomicLong();
+    public final AtomicLong storePurgeableRows = new AtomicLong();
     public final LatencyRecorder storeCommitNs = new LatencyRecorder();
     public final AtomicLong dropCopyMessages = new AtomicLong();
     public final AtomicLong dropCopyReplayed = new AtomicLong();
@@ -78,6 +85,17 @@ public final class PostTradeMetrics
         counter(r, "lmb_posttrade_dropcopy_logons_rejected", "Drop copy logons refused", dropCopyLogonsRejected);
         gauge(r, "lmb_posttrade_dropcopy_sessions", "Drop copy sessions logged on", dropCopySessions::get);
         counter(r, "lmb_posttrade_store_gaps", "pt_gap rows committed by the trade store", storeGaps);
+        counter(r, "lmb_posttrade_export_failures", "Failed trade export passes (store or database down)",
+            exportFailures);
+        counter(r, "lmb_posttrade_export_conflicts", "Export objects that exist with different content",
+            exportConflicts);
+        counter(r, "lmb_posttrade_export_files", "Daily trade files uploaded", exportFiles);
+        gauge(r, "lmb_posttrade_export_last_date", "Latest exported trading date (yyyymmdd)", exportLastDate::get);
+        gauge(r, "lmb_posttrade_export_pending_days", "Trading dates over on every shard and not exported yet",
+            exportPendingDays::get);
+        counter(r, "lmb_posttrade_store_purged_rows", "pt_trade and pt_fill rows deleted by retention", storePurgedRows);
+        gauge(r, "lmb_posttrade_store_purgeable_rows", "Rows retention would delete (purgeEnabled=false)",
+            storePurgeableRows::get);
         counter(r, "lmb_posttrade_surveillance_records", "Records written to the surveillance sink", surveillanceRecords);
         counter(r, "lmb_posttrade_surveillance_errors", "Surveillance write/produce failures", surveillanceErrors);
     }

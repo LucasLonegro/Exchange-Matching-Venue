@@ -12,6 +12,7 @@ Placement rules encoded here:
 - gateways, both market data publishers (A and B on different hosts) and the consolidators sit in the
   leaders' zone; control plane instance i and post-trade instance i in zones[i]; replayers in the last
   zone (away from the leaders, they re-execute the log).
+- one archiver per matcher host (it reads the member dirs of its host; listed for monitoring only).
 - ports keep the io.lmb.common.Topology defaults, so every member of every shard has distinct ports
   even when hosts are shared.
 - `lmb.shard.S.member.M.zone` is not read by Topology (contract change request); monitoring uses it.
@@ -75,6 +76,23 @@ def build(site, region_key):
     lines += ["", f"# ---- shadow replayers (one per shard) in {zones[-1]}; not Topology keys (monitoring only) ----"]
     lines += [f"lmb.replayer.{s}.host=rp-{zones[-1]}-{s // 8 + 1:02d}.{dom}" for s in range(shards)]
     lines += [f"lmb.replayer.{s}.metricsPort={9900 + s}" for s in range(shards)]
+    member_hosts = sorted({f"mx-{zones[m]}-{s // per_host + 1:02d}.{dom}" for s in range(shards) for m in range(members)})
+    lines += ["", "# ---- S3 archive (docs/operations.md 4.11): endpoint and region in /etc/lmb/s3.env, keys in",
+              "# /etc/lmb/archiver.env. Members purge only what the archiver confirmed in lmb-worm (archived.log). ----",
+              "lmb.cluster.purge.requireArchived=true",
+              "# One lmb-archiver.service (archiver-0) per matcher host: lmb.archiver.memberDirs is left empty, so it reads",
+              "# the member dirs of that host under lmb.data.dir (found at start). Uploads between the 19:00 day roll and",
+              "# the 07:00 pre-open (calendar defaults); a missed night is caught up the next one, nothing is purged",
+              "# meanwhile. Every archiver is instance 0, so metrics on 9830 on every host.",
+              "lmb.archiver.bucket=lmb-worm", "lmb.archiver.window=19:30-06:30", "lmb.archiver.zone=Europe/Paris",
+              "lmb.archiver.metricsPort=9830",
+              "# lmb.archiver.instances / .<i>.host are monitoring keys (one per matcher host)",
+              f"lmb.archiver.instances={len(member_hosts)}"]
+    lines += [f"lmb.archiver.{i}.host={h}" for i, h in enumerate(member_hosts)]
+    lines += ["# ---- daily trade files (per firm + tape) to lmb-exports (docs/operations.md 4.12); the trade store keeps",
+              "# every row: purge stays off until the exports are checked (4.12 to turn it on) ----",
+              "lmb.posttrade.export.enabled=true", "lmb.posttrade.export.bucket=lmb-exports",
+              "lmb.posttrade.tradestore.retentionDays=30", "lmb.posttrade.tradestore.purgeEnabled=false"]
     lines += ["", "# ---- reference data: symbols and firms live in the control plane's database (operator API). Gateways,",
               "# post-trade and consolidators read GET /internal/v1/symbols on both instances (token: LMB_SYMBOLS_TOKEN;",
               "# the control plane's own: LMB_CONTROLPLANE_SERVICETOKEN) ----"]
