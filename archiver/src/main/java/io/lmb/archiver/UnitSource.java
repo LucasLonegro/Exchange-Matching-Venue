@@ -15,4 +15,10 @@ public interface UnitSource
      */
     List<ArchiveUnit> pending(MemberDir member, ArchiveLedger ledger, ObjectStore store)
         throws IOException, SourceChangedException;
+
+    /** Closed runs of this member that cannot be archived yet (e.g. waiting on a peer for their trading date). */
+    default int waitingCount(final MemberDir member)
+    {
+        return 0;
+    }
 }

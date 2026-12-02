@@ -1228,13 +1228,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "posttrade-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "posttrade-s3-secret-key"
                   optional: true
           resources:
             requests:

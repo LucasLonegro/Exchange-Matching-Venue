@@ -109,6 +109,13 @@ echo "remote hosts (bash -c standing in for ssh)"; setup "$FUT"; export LMB_UPGR
 check "exit 0, same order" '[ $RC = 0 ] && [ "$(link)" = new ] && [ "$(restarts)" = "$ORDER" ]'
 unset LMB_UPGRADE_LOCAL_HOSTS; finish
 
+echo "same non-templated unit on multiple hosts"; setup "$FUT"
+export LMB_UPGRADE_SERVICES="gateway-0 lmb-archiver.service@h1 lmb-archiver.service@h2"
+run
+check "exit 0" '[ $RC = 0 ]'
+check "restarts lmb-archiver.service on every host" '[ "$(grep -c "^restart lmb-archiver.service " "$T/calls.log")" = 2 ]'
+finish
+
 echo "--rollback without a recorded run"; setup "$FUT"; run --rollback
 check "exit 1, nothing changed" '[ $RC = 1 ] && nothing_changed'
 finish

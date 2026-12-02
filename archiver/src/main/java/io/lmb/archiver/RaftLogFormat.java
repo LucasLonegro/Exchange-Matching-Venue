@@ -29,6 +29,15 @@ public final class RaftLogFormat
 {
     public static final byte[] RANGE_MAGIC = "LMBRL001".getBytes(StandardCharsets.US_ASCII);
     public static final byte[] SNAPSHOT_MAGIC = "LMBSN001".getBytes(StandardCharsets.US_ASCII);
+    public static final int MAX_RECORD_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_TERMS = 1_000_000;
+    private static final int MAX_SECTIONS = 1024;
+
+    @FunctionalInterface
+    public interface EntryConsumer
+    {
+        void onEntry(long endPosition, byte[] message) throws IOException;
+    }
 
     private RaftLogFormat()
     {
@@ -87,8 +96,14 @@ public final class RaftLogFormat
         return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array();
     }
 
-    /** Reads a range object's uncompressed content. */
+    /** Reads a range object's uncompressed content into a list. */
     public static RangeHeader readRange(final InputStream in, final List<Entry> entries) throws IOException
+    {
+        return readRange(in, (position, message) -> entries.add(new Entry(position, message)));
+    }
+
+    /** Streams a range object's uncompressed content one entry at a time. */
+    public static RangeHeader readRange(final InputStream in, final EntryConsumer consumer) throws IOException
     {
         final DataInputStream d = new DataInputStream(in);
         magic(d, RANGE_MAGIC);
@@ -97,25 +112,47 @@ public final class RaftLogFormat
         final long start = i64(d);
         final long end = i64(d);
         final int n = i32(d);
-        final List<TermBase> terms = new ArrayList<>();
+        if (n < 0 || n > MAX_TERMS)
+        {
+            throw new IOException("bad term count " + n);
+        }
+        final List<TermBase> terms = new ArrayList<>(n);
         for (int i = 0; i < n; i++)
         {
             terms.add(new TermBase(i64(d), i64(d)));
         }
+        final byte[] posRest = new byte[7];
         while (true)
         {
-            final long position;
-            try
-            {
-                position = Long.reverseBytes(d.readLong());
-            }
-            catch (final EOFException eof)
+            final int b0 = d.read();
+            if (b0 < 0)
             {
                 break;
             }
-            final byte[] message = new byte[i32(d)];
+            try
+            {
+                d.readFully(posRest);
+            }
+            catch (final EOFException eof)
+            {
+                throw new IOException("truncated raft entry position", eof);
+            }
+            final long position = (b0 & 0xFFL) |
+                ((posRest[0] & 0xFFL) << 8) |
+                ((posRest[1] & 0xFFL) << 16) |
+                ((posRest[2] & 0xFFL) << 24) |
+                ((posRest[3] & 0xFFL) << 32) |
+                ((posRest[4] & 0xFFL) << 40) |
+                ((posRest[5] & 0xFFL) << 48) |
+                ((posRest[6] & 0xFFL) << 56);
+            final int len = i32(d);
+            if (len < 0 || len > MAX_RECORD_BYTES)
+            {
+                throw new IOException("bad raft entry length " + len);
+            }
+            final byte[] message = new byte[len];
             d.readFully(message);
-            entries.add(new Entry(position, message));
+            consumer.onEntry(position, message);
         }
         return new RangeHeader(shard, date, start, end, terms);
     }
@@ -126,12 +163,20 @@ public final class RaftLogFormat
         final DataInputStream d = new DataInputStream(in);
         magic(d, SNAPSHOT_MAGIC);
         final SnapshotHeader h = new SnapshotHeader(i32(d), i32(d), i64(d), i64(d), i32(d));
+        if (h.sections() < 0 || h.sections() > MAX_SECTIONS)
+        {
+            throw new IOException("bad snapshot section count " + h.sections());
+        }
         for (int s = 0; s < h.sections(); s++)
         {
             final int serviceId = i32(d);
             final List<byte[]> messages = new ArrayList<>();
-            for (int len = i32(d); len >= 0; len = i32(d))
+            for (int len = i32(d); len != -1; len = i32(d))
             {
+                if (len < 0 || len > MAX_RECORD_BYTES)
+                {
+                    throw new IOException("bad snapshot message length " + len);
+                }
                 final byte[] m = new byte[len];
                 d.readFully(m);
                 messages.add(m);

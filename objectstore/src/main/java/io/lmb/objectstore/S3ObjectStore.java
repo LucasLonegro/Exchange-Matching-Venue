@@ -61,6 +61,7 @@ public final class S3ObjectStore implements ObjectStore
 
     public S3ObjectStore(final S3Settings settings, final String bucket)
     {
+        ObjectStores.checkBucket(bucket);
         this.settings = settings;
         this.bucket = bucket;
         final AwsCredentialsProvider credentials = settings.accessKey() == null ?
@@ -70,10 +71,9 @@ public final class S3ObjectStore implements ObjectStore
             .region(Region.of(settings.region()))
             .credentialsProvider(credentials)
             .forcePathStyle(settings.pathStyle())
-            .httpClient(UrlConnectionHttpClient.builder()
+            .httpClientBuilder(UrlConnectionHttpClient.builder()
                 .connectionTimeout(settings.connectTimeout())
-                .socketTimeout(settings.readTimeout())
-                .build())
+                .socketTimeout(settings.readTimeout()))
             .overrideConfiguration(o -> o
                 .apiCallAttemptTimeout(settings.attemptTimeout())
                 .retryStrategy(r -> r.maxAttempts(settings.maxAttempts())));
@@ -96,7 +96,15 @@ public final class S3ObjectStore implements ObjectStore
         {
             return existing.get();
         }
-        final long size = Files.size(file);
+        final long size;
+        try
+        {
+            size = Files.size(file);
+        }
+        catch (final IOException ex)
+        {
+            throw error("put", key, ex);
+        }
         final Map<String, String> userMeta = new HashMap<>(metadata);
         userMeta.put(CONTENT_SHA256, contentSha256);
         final Instant retainUntil = settings.lockDays() > 0 ?
@@ -172,9 +180,10 @@ public final class S3ObjectStore implements ObjectStore
         {
             final GetObjectResponse r = client.getObject(
                 b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED), ResponseTransformer.toFile(tmp));
-            if (Files.size(tmp) != r.contentLength())
+            final long actual = Files.size(tmp);
+            if (r.contentLength() == null || actual != r.contentLength())
             {
-                throw new IOException("get s3://" + bucket + "/" + key + " failed: read " + Files.size(tmp) +
+                throw new IOException("get s3://" + bucket + "/" + key + " failed: read " + actual +
                     " bytes, expected " + r.contentLength());
             }
             try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE))
@@ -195,9 +204,21 @@ public final class S3ObjectStore implements ObjectStore
         {
             throw error("get", key, ex);
         }
+        catch (final IOException ex)
+        {
+            throw ex.getMessage() != null && ex.getMessage().contains("s3://" + bucket + "/" + key) ? ex :
+                error("get", key, ex);
+        }
         finally
         {
-            Files.deleteIfExists(tmp);
+            try
+            {
+                Files.deleteIfExists(tmp);
+            }
+            catch (final IOException ignored)
+            {
+                // never mask an in-flight exception
+            }
         }
     }
 

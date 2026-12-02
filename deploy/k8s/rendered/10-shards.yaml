@@ -215,11 +215,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -238,13 +233,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -263,9 +258,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -599,11 +591,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -622,13 +609,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -647,9 +634,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -983,11 +967,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -1006,13 +985,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -1031,9 +1010,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -1367,11 +1343,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -1390,13 +1361,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -1415,9 +1386,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -1751,11 +1719,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -1774,13 +1737,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -1799,9 +1762,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -2135,11 +2095,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -2158,13 +2113,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -2183,9 +2138,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -2519,11 +2471,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -2542,13 +2489,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -2567,9 +2514,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -2903,11 +2847,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -2926,13 +2865,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -2951,9 +2890,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -3287,11 +3223,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -3310,13 +3241,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -3335,9 +3266,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -3671,11 +3599,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -3694,13 +3617,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -3719,9 +3642,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -4055,11 +3975,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -4078,13 +3993,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -4103,9 +4018,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -4439,11 +4351,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -4462,13 +4369,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -4487,9 +4394,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -4823,11 +4727,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -4846,13 +4745,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -4871,9 +4770,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -5207,11 +5103,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -5230,13 +5121,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -5255,9 +5146,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -5591,11 +5479,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -5614,13 +5497,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -5639,9 +5522,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"
@@ -5975,11 +5855,6 @@ spec:
               value: "256m"
             - name: "LMB_EXTERNAL_DRIVER"
               value: "0"
-            - name: "LMB_CLUSTER_SECRET"
-              valueFrom:
-                secretKeyRef:
-                  name: "lmb-secrets"
-                  key: "cluster-secret"
             - name: "LMB_INSTANCE_ID"
               value: "0"
             - name: "LMB_GC"
@@ -5998,13 +5873,13 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-access-key"
+                  key: "archiver-s3-access-key"
                   optional: true
             - name: "LMB_S3_SECRETKEY"
               valueFrom:
                 secretKeyRef:
                   name: "lmb-secrets"
-                  key: "s3-secret-key"
+                  key: "archiver-s3-secret-key"
                   optional: true
           resources:
             requests:
@@ -6023,9 +5898,6 @@ spec:
             capabilities:
               drop:
                 - "ALL"
-              add:
-                - "IPC_LOCK"
-                - "SYS_NICE"
           volumeMounts:
             - name: "config"
               mountPath: "/etc/lmb/topology.properties"

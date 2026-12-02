@@ -42,14 +42,24 @@ $RUN systemctl enable lmb.target lmb-fix-tls.service lmb-archiver.service
 for t in $TIMERS; do $RUN systemctl enable --now "$t.timer"; done
 # The bucket must be off this VM (the members purge only what it holds): warn on a local or missing endpoint.
 s3=/etc/lmb/s3.env; [ -e "$s3" ] || s3="$HERE/etc/s3.env"
-endpoint="$(sed -n 's/^LMB_S3_ENDPOINT=//p' "$s3" | tail -1)"
-case "$endpoint" in
-  "") echo "WARNING: LMB_S3_ENDPOINT unset in $s3 (AWS default for the region); set it explicitly" >&2 ;;
-  *://localhost*|*://127.*|*://\[::1\]*|*://0.0.0.0*|*://"$(hostname)"*|*://"$(hostname -f 2>/dev/null)"*)
+endpoint="$(sed -n 's/^LMB_S3_ENDPOINT=//p' "$s3" | tail -1 | tr -d '"')"
+if [ -z "$endpoint" ]; then
+  echo "WARNING: LMB_S3_ENDPOINT unset in $s3 (AWS default for the region); set it explicitly" >&2
+else
+  host="${endpoint#*://}"; host="${host%%/*}"; host="${host##*@}"
+  case "$host" in \[*\]:*) host="${host#\[}"; host="${host%%\]*}" ;; \[*\]) host="${host#\[}"; host="${host%\]}" ;; *) host="${host%%:*}" ;; esac
+  me="$(hostname 2>/dev/null || true)"; fqdn="$(hostname -f 2>/dev/null || true)"
+  case "$host" in
+    localhost|127.*|::1|0.0.0.0)
       echo "WARNING: LMB_S3_ENDPOINT=$endpoint is this VM; the archive must be off it (docs/operations.md 2.5)" >&2 ;;
-esac
+    *)
+      if { [ -n "$me" ] && [ "$host" = "$me" ]; } || { [ -n "$fqdn" ] && [ "$host" = "$fqdn" ]; }; then
+        echo "WARNING: LMB_S3_ENDPOINT=$endpoint is this VM; the archive must be off it (docs/operations.md 2.5)" >&2
+      fi ;;
+  esac
+fi
 for f in archiver posttrade; do
-  [ -n "$RUN" ] || grep -qs '^LMB_S3_SECRETKEY=.' "/etc/lmb/$f.env" ||
+  [ -n "$RUN" ] || grep -Eqs '^LMB_S3_SECRET_?KEY=.' "/etc/lmb/$f.env" ||
     echo "WARNING: no LMB_S3_ACCESSKEY/LMB_S3_SECRETKEY in /etc/lmb/$f.env (etc/secrets.env.example)" >&2
 done
 echo "installed; create the secrets (deploy/hosted/etc/secrets.env.example), then: systemctl start lmb.target"

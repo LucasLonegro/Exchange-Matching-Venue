@@ -80,10 +80,9 @@ The common lookup maps `lmb.s3.accessKey` to `LMB_S3_ACCESSKEY`; the design's `L
 
 ## Known gaps
 
-* `minio/minio` (Docker Hub, also used by `deploy/local/docker-compose.yml`) can no longer be pulled
-  anonymously, nor from quay.io. The IT passes with `MINIO_IMAGE=bitnamilegacy/minio:2024.10.13` (same MinIO
-  release; Bitnami runs a setup server first, the script waits for it). The compose file still names the old
-  images (`minio/minio`, `minio/mc`).
+* `minio/minio` (Docker Hub) can no longer be pulled anonymously, nor from quay.io. Both `scripts/testing/s3-it.sh`
+  and `deploy/local/docker-compose.yml` use `bitnamilegacy/minio:2024.10.13` (archived Bitnami build; no security
+  updates).
 * `list` returns no sha or metadata (one HEAD per object would be needed).
 * `FileObjectStore` keeps no Object Lock semantics (files are plain, deletable); it is for local use only.
 * No server-side copy, delete or presigned URLs yet (presigned downloads of `lmb-exports` come later).

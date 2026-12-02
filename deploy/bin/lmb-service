@@ -27,7 +27,9 @@ id=""; [ "$arg" != "$svc" ] && id="${arg#*-}"
 
 ETC="${LMB_ETC:-/etc/lmb}"
 set -a
-for f in "$ETC/lmb.env" "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
+[ -f "$ETC/lmb.env" ] && . "$ETC/lmb.env"
+case "$svc" in archiver|posttrade) [ -f "$ETC/s3.env" ] && . "$ETC/s3.env" ;; esac
+for f in "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
   # shellcheck disable=SC1090
   [ -f "$f" ] && . "$f"
 done

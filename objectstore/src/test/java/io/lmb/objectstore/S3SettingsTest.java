@@ -66,10 +66,16 @@ class S3SettingsTest
             Map.of("lmb.s3.lockMode", "LEGAL"),
             Map.of("lmb.s3.lockDays", "3"),
             Map.of("lmb.s3.accessKey", "only-one"),
-            Map.of("lmb.s3.maxAttempts", "0")))
+            Map.of("lmb.s3.maxAttempts", "0"),
+            Map.of("lmb.s3.connectTimeoutMs", "0"),
+            Map.of("lmb.s3.readTimeoutMs", "-1"),
+            Map.of("lmb.s3.attemptTimeoutSec", "0")))
         {
             assertThrows(IllegalArgumentException.class, () -> S3Settings.from(bad::get), bad.toString());
         }
+        final S3Settings alt = S3Settings.from(Map.of("lmb.s3.access-key", "ak", "lmb.s3.secret-key", "sk")::get);
+        assertEquals("ak", alt.accessKey());
+        assertEquals("sk", alt.secretKey());
     }
 
     @Test

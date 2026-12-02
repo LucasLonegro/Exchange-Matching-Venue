@@ -81,6 +81,52 @@ final class ArchiverUnitTest
     }
 
     @Test
+    void metricsPortZeroStaysDisabledForNonZeroInstance(@TempDir final Path dir) throws Exception
+    {
+        final Path topoFile = dir.resolve("topo.properties");
+        Files.writeString(topoFile, "lmb.data.dir=" + dir + "\nlmb.archiver.metricsPort=0\n");
+        final ArchiverConfig c = ArchiverConfig.load(io.lmb.common.Topology.load(topoFile), 3);
+        assertEquals(0, c.metricsPort);
+        assertEquals(dir.resolve("cluster-node").toAbsolutePath(), c.scanDir);
+    }
+
+    @Test
+    void seedsLastArchivedMetricsFromExistingLedger(@TempDir final Path dir) throws Exception
+    {
+        final MemberDir member = MemberDir.of(dir.resolve("cluster-node/shard-0-member-0"));
+        Files.createDirectories(member.path());
+        ArchiveLedger.appendEvents(member.path(), 1, 10, "events/shard-0/20260105/1-10.events.gz", "ab".repeat(32));
+        final ArchiverConfig c = new ArchiverConfig();
+        c.scanDir = dir.resolve("cluster-node");
+        c.tmpDir = dir.resolve("tmp");
+        final ArchiverMetrics metrics = new ArchiverMetrics();
+        try (FileObjectStore store = new FileObjectStore(dir.resolve("store"), "lmb-worm"))
+        {
+            final Archiver a = new Archiver(c, store, List.of((m, l, s) -> List.of()), metrics, Clock.systemUTC());
+            a.runOnce();
+            assertEquals(20260105, metrics.member(member).lastArchivedDate.get());
+            assertTrue(metrics.member(member).lastSuccessMs.get() > 0);
+        }
+    }
+
+    @Test
+    void raftLogFormatRejectsTruncatedTrailingBytesAndBadLengths() throws Exception
+    {
+        final ByteArrayOutputStream range = new ByteArrayOutputStream();
+        RaftLogFormat.writeRangeHeader(range, new RaftLogFormat.RangeHeader(0, 20260105, 0, 64, List.of()));
+        range.write(new byte[] { 1, 2, 3 }); // truncated 8-byte position
+        assertThrows(IOException.class,
+            () -> RaftLogFormat.readRange(new ByteArrayInputStream(range.toByteArray()), new java.util.ArrayList<>()));
+
+        final ByteArrayOutputStream snap = new ByteArrayOutputStream();
+        RaftLogFormat.writeSnapshotHeader(snap, new RaftLogFormat.SnapshotHeader(0, 20260105, 64, 0, 1));
+        snap.write(RaftLogFormat.le(0)); // serviceId
+        snap.write(RaftLogFormat.le(-2)); // invalid negative length (only -1 terminates)
+        assertThrows(IOException.class,
+            () -> RaftLogFormat.readSnapshot(new ByteArrayInputStream(snap.toByteArray()), new java.util.ArrayList<>()));
+    }
+
+    @Test
     void missingOrTornMemberFilesNeverCrash(@TempDir final Path dir) throws Exception
     {
         final MemberDir missing = MemberDir.of(dir.resolve("shard-0-member-0"));

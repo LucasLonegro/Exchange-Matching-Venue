@@ -116,9 +116,20 @@ public final class ArchiveFiles
         /** Delivers the next complete message; false if none is available (end of recording or of recorded data). */
         public boolean next(final MessageHandler handler)
         {
+            return next(Long.MAX_VALUE, handler);
+        }
+
+        /**
+         * Delivers the next complete message ending at or before {@code limitPosition}; false if none is available
+         * before that limit (padding up to {@code limitPosition} still advances {@link #position()}).
+         */
+        public boolean next(final long limitPosition, final MessageHandler handler)
+        {
             long p = position;
+            final long limit = recording.stopPosition() == AeronArchive.NULL_POSITION ?
+                limitPosition : Math.min(recording.stopPosition(), limitPosition);
             int assembled = -1;
-            while (recording.stopPosition() == AeronArchive.NULL_POSITION || p < recording.stopPosition())
+            while (p < limit)
             {
                 if (!map(p))
                 {
@@ -146,6 +157,10 @@ public final class ArchiveFiles
                         " in " + archiveDir + " is not a frame boundary");
                 }
                 final long next = p + aligned;
+                if (next > limit)
+                {
+                    break;
+                }
                 final int type = segment.getShort(offset + HeaderFlyweight.TYPE_FIELD_OFFSET, ByteOrder.LITTLE_ENDIAN) & 0xFFFF;
                 p = next;
                 if (type != HeaderFlyweight.HDR_TYPE_DATA)

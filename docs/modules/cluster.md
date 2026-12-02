@@ -437,6 +437,7 @@ Tests: `./mvnw -q -pl cluster-node test`, `./mvnw -q -pl cluster-client test`.
 * Raft-log reader: no snapshot loading helper; open-term commit position is not known offline.
 * Purge gate: a gated member purges only what the archiver of its host confirmed (every profile runs one,
   operations.md 4.11); while it is stopped or failing the member purges nothing and its disk grows (held metrics).
-  With the archiver running the disk stays flat (archiver `ArchiveEndToEndTest`, a re-seeded member included). Snapshots the archiver does not list (periodic `snapshotIntervalSec` or manual ones) are never
-  purged. Raft coverage must start at or before the member's log recording start (a re-seeded member's
-  log starts at a segment base, not at a day snapshot): otherwise its log is held for good.
+  With the archiver running the disk stays flat (archiver `ArchiveEndToEndTest`, a re-seeded member included).
+  Snapshots outside `day-snapshots.txt` (periodic `snapshotIntervalSec` or manual ones) are purged once the archived
+  Raft log covers `[e.logPosition, keep)`. Raft coverage must start at or before the member's log recording start
+  (a re-seeded member's log starts at a segment base, not at a day snapshot): otherwise its log is held for good.

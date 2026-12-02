@@ -79,7 +79,7 @@ public final class PostTrade implements AutoCloseable
                 exporter = new TradeExporter(config.dbUrl, config.dbUser, config.dbPassword,
                     "tradestore-" + config.instance, () -> ObjectStores.open(config.s3Config, config.exportBucket),
                     config.dataDir.resolve("export-tmp"), config.exportEnabled, config.retentionDays,
-                    config.purgeEnabled, metrics).start(config.exportIntervalMs);
+                    config.purgeEnabled, metrics);
             }
             if (config.dropCopyEnabled)
             {
@@ -107,6 +107,10 @@ public final class PostTrade implements AutoCloseable
             for (final SinkRunner r : runners)
             {
                 r.start();
+            }
+            if (exporter != null)
+            {
+                exporter.start(config.exportIntervalMs);
             }
         }
         catch (final IOException | RuntimeException e)
@@ -192,14 +196,14 @@ public final class PostTrade implements AutoCloseable
             return;
         }
         closed = true;
+        for (final SinkRunner r : runners)
+        {
+            r.close();
+        }
         if (exporter != null)
         {
             exporter.close();
             exporter = null;
-        }
-        for (final SinkRunner r : runners)
-        {
-            r.close();
         }
         if (dropCopyEngine != null)
         {

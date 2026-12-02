@@ -52,6 +52,7 @@ final class LogPurger implements Agent
     private final long intervalNs;
     private final File memberDir;
     private final boolean requireArchived;
+    private final ArchiveLedger.Cache ledgerCache;
     private long heldWarnedAt = Long.MIN_VALUE;
     private volatile long heldBytes;
     private AeronArchive archive;
@@ -70,6 +71,7 @@ final class LogPurger implements Agent
     {
         this.memberDir = memberDir;
         this.requireArchived = requireArchived;
+        this.ledgerCache = requireArchived ? new ArchiveLedger.Cache(memberDir.toPath()) : null;
         this.retainDays = retainDays;
         this.clusterDir = new File(memberDir, "cluster");
         this.daySnapshotFile = new File(memberDir, DaySnapshots.FILE_NAME);
@@ -159,10 +161,11 @@ final class LogPurger implements Agent
         confirmed.sort((a, b) -> Long.compare(b, a));
 
         final long keep = retainDays > 0 && confirmed.size() > retainDays ? confirmed.get(retainDays) : -1;
-        final ArchiveLedger ledger = requireArchived && keep >= 0 ? ArchiveLedger.read(memberDir.toPath()) : null;
+        final ArchiveLedger ledger = ledgerCache != null && keep >= 0 ? ledgerCache.read() : null;
         long held = 0;
         final StringBuilder heldWhat = new StringBuilder();
         long start = Long.MAX_VALUE;
+        RuntimeException failure = null;
         final Set<Long> logRecordings = new HashSet<>();
         for (final RecordingLog.Entry e : entries)
         {
@@ -177,33 +180,46 @@ final class LogPurger implements Agent
                 if (keep > xStart)
                 {
                     final long end = x.stop == AeronArchive.NULL_POSITION ? archive.getRecordingPosition(e.recordingId) : x.stop;
-                    final long lowest = AeronArchive.segmentFileBasePosition(
-                        x.start, x.start, x.termLength, x.segmentLength) + x.segmentLength;
-                    final long wanted = AeronArchive.segmentFileBasePosition(
-                        x.start, Math.min(keep, end), x.termLength, x.segmentLength);
-                    long target = wanted;
-                    if (ledger != null)
+                    if (end > xStart)
                     {
-                        final long covered = ledger.raftCoveredUpTo(x.start);
-                        target = AeronArchive.segmentFileBasePosition(
-                            x.start, Math.min(Math.min(keep, end), Math.max(x.start, covered)), x.termLength, x.segmentLength);
-                        if (wanted >= lowest && target < wanted)
+                        final long lowest = AeronArchive.segmentFileBasePosition(
+                            x.start, x.start, x.termLength, x.segmentLength) + x.segmentLength;
+                        final long wanted = AeronArchive.segmentFileBasePosition(
+                            x.start, Math.min(keep, end), x.termLength, x.segmentLength);
+                        long target = wanted;
+                        if (ledger != null)
                         {
-                            final long from = Math.max(target, x.start);
-                            held += wanted - from;
-                            heldWhat.append(" log recording ").append(e.recordingId).append(" [").append(from)
-                                .append(", ").append(wanted).append(") (archived.log covers it up to ").append(covered)
-                                .append(");");
+                            final long covered = ledger.raftCoveredUpTo(x.start);
+                            target = AeronArchive.segmentFileBasePosition(
+                                x.start, Math.min(Math.min(keep, end), Math.max(x.start, covered)), x.termLength, x.segmentLength);
+                            if (wanted >= lowest && target < wanted)
+                            {
+                                final long from = Math.max(target, x.start);
+                                held += wanted - from;
+                                heldWhat.append(" log recording ").append(e.recordingId).append(" [").append(from)
+                                    .append(", ").append(wanted).append(") (archived.log covers it up to ").append(covered)
+                                    .append(");");
+                            }
                         }
-                    }
-                    if (target >= lowest)
-                    {
-                        archive.purgeSegments(e.recordingId, target);
-                        bytesPurged += target - x.start;
-                        purges++;
-                        xStart = target;
-                        LOG.info("purged log recording {} below {} ({} bytes); keeping from the day snapshot at {} " +
-                            "({} day roll(s) back)", e.recordingId, target, target - x.start, keep, retainDays);
+                        if (target >= lowest)
+                        {
+                            try
+                            {
+                                archive.purgeSegments(e.recordingId, target);
+                                bytesPurged += target - x.start;
+                                purges++;
+                                xStart = target;
+                                LOG.info("purged log recording {} below {} ({} bytes); keeping from the day snapshot at {} " +
+                                    "({} day roll(s) back)", e.recordingId, target, target - x.start, keep, retainDays);
+                            }
+                            catch (final RuntimeException ex)
+                            {
+                                if (failure == null)
+                                {
+                                    failure = ex;
+                                }
+                            }
+                        }
                     }
                 }
                 start = Math.min(start, xStart);
@@ -234,11 +250,21 @@ final class LogPurger implements Agent
                 }
                 else if (x != null)
                 {
-                    archive.purgeRecording(e.recordingId);
-                    extents.put(e.recordingId, null);
-                    bytesPurged += Math.max(0, x.stop - x.start);
-                    purges++;
-                    LOG.info("purged snapshot recording {} (service {} at {})", e.recordingId, e.serviceId, e.logPosition);
+                    try
+                    {
+                        archive.purgeRecording(e.recordingId);
+                        extents.put(e.recordingId, null);
+                        bytesPurged += Math.max(0, x.stop - x.start);
+                        purges++;
+                        LOG.info("purged snapshot recording {} (service {} at {})", e.recordingId, e.serviceId, e.logPosition);
+                    }
+                    catch (final RuntimeException ex)
+                    {
+                        if (failure == null)
+                        {
+                            failure = ex;
+                        }
+                    }
                 }
             }
         }
@@ -253,6 +279,10 @@ final class LogPurger implements Agent
         heldBytes = held;
         logStartPosition = newStart;
         keepPosition = keep;
+        if (failure != null)
+        {
+            throw failure;
+        }
     }
 
     /** Bytes the last pass wanted to purge but the ledger does not cover (0 with the gate off). */

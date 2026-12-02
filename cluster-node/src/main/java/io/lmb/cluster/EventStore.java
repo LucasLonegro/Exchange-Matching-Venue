@@ -80,6 +80,7 @@ public final class EventStore implements AutoCloseable
     private volatile long purgedCount;
     /** Member dir holding {@code archived.log} when the purge gate is on; null = purge what retention selects. */
     private Path ledgerDir;
+    private ArchiveLedger.Cache ledgerCache;
     private volatile long heldSegments;
     private long heldWarnedDayStart = -1;
     private final ByteBuffer entryBuffer = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
@@ -275,6 +276,7 @@ public final class EventStore implements AutoCloseable
     public void requireArchived(final Path memberDir)
     {
         this.ledgerDir = memberDir;
+        this.ledgerCache = memberDir == null ? null : new ArchiveLedger.Cache(memberDir);
     }
 
     /** Closed segments retention selected at its last pass that the ledger did not cover (kept). */
@@ -300,21 +302,15 @@ public final class EventStore implements AutoCloseable
         return applyRetention(System.currentTimeMillis());
     }
 
-    /**
-     * Hides the segments selected by the policy from the index (new requests for their events get TOO_OLD),
-     * then purges their recordings. A recording with an active replay cannot be purged; it is retried on
-     * the next pass. segments.dat keeps a segment until its recording is purged, so a crash in between
-     * only means the segment is selected again after restart.
-     */
     /** Number of the selected oldest segments the ledger covers (all of them with the gate off). */
     private int gate(final EventIndex.Segment[] all, final int selected)
     {
-        if (ledgerDir == null || selected == 0)
+        if (ledgerCache == null || selected == 0)
         {
             heldSegments = 0;
             return selected;
         }
-        final ArchiveLedger ledger = ArchiveLedger.read(ledgerDir);
+        final ArchiveLedger ledger = ledgerCache.read();
         int covered = 0;
         while (covered < selected && ledger.eventsCovered(all[covered].firstSeq(), all[covered].lastSeq()))
         {
@@ -333,6 +329,12 @@ public final class EventStore implements AutoCloseable
         return covered;
     }
 
+    /**
+     * Hides the segments selected by the policy from the index (new requests for their events get TOO_OLD),
+     * then purges their recordings. A recording with an active replay cannot be purged; it is retried on
+     * the next pass. segments.dat keeps a segment until its recording is purged, so a crash in between
+     * only means the segment is selected again after restart.
+     */
     int applyRetention(final long nowMs)
     {
         final EventIndex.Segment[] all = index.segments();

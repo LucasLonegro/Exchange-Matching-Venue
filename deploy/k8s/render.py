@@ -14,7 +14,8 @@ secret manager:
                        ledger-db-password, access-db-url, access-db-user, access-db-password,
                        access-service-token (gateways and post-trade read the access directory with it),
                        controlplane-service-token (gateways, post-trade and consolidators read the symbol
-                       directory, GET /internal/v1/symbols, with it), s3-access-key, s3-secret-key
+                       directory, GET /internal/v1/symbols, with it), archiver-s3-access-key,
+                       archiver-s3-secret-key, posttrade-s3-access-key, posttrade-s3-secret-key
                        (optional: archiver sidecars and post-trade; without them the AWS SDK default chain)
   lmb-operators        controlplane, access: one `<name> <sha256 of token>` line per operator
   lmb-gateway-tls      tls.crt, tls.key (type kubernetes.io/tls; the key in PKCS#8, e.g. cert-manager
@@ -182,22 +183,25 @@ def pod_spec(v, component, cfg, containers, init=None, host_network=True, extra_
     return spec
 
 
-def lmb_container(v, service, cfg, env, metrics_port, ports, mounts, huge=None, external_driver=True, ready=True):
+def lmb_container(v, service, cfg, env, metrics_port, ports, mounts, huge=None, external_driver=True, ready=True,
+                  cluster_secret=True, rt_caps=True):
     e = [{"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
          {"name": "LMB_HEAP", "value": cfg["heap"]},
-         {"name": "LMB_EXTERNAL_DRIVER", "value": "1" if external_driver else "0"},
-         {"name": "LMB_CLUSTER_SECRET", "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": "cluster-secret"}}}]
+         {"name": "LMB_EXTERNAL_DRIVER", "value": "1" if external_driver else "0"}]
+    if cluster_secret:
+        e.append({"name": "LMB_CLUSTER_SECRET", "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": "cluster-secret"}}})
     if external_driver:
         e.append({"name": "LMB_AERON_DIR", "value": "/dev/shm/aeron"})
     if huge:
         e.append({"name": "LMB_LARGE_PAGES", "value": "1"})
     e += [{"name": k, "value": str(val)} for k, val in env.items()]
+    caps = {"drop": ["ALL"], "add": ["IPC_LOCK", "SYS_NICE"]} if rt_caps else {"drop": ["ALL"]}
     c = {
         "name": service, "image": v["image"], "args": [service], "env": e,
         "resources": res(cfg["cpu"], cfg["memory"], huge),
         "ports": [{"name": n, "containerPort": p, "protocol": proto} for n, p, proto in ports],
         "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
-                            "capabilities": {"drop": ["ALL"], "add": ["IPC_LOCK", "SYS_NICE"]}},
+                            "capabilities": caps},
         "volumeMounts": [{"name": "config", "mountPath": "/etc/lmb/topology.properties", "subPath": "topology.properties"},
                          {"name": "logs", "mountPath": "/var/log/lmb"}] + mounts,
     }
@@ -223,17 +227,18 @@ def archiver_sidecar(v, s, bp):
            "LMB_S3_REGION": a["s3Region"], "LMB_S3_ENDPOINT": a.get("s3Endpoint", ""),
            "LMB_S3_PATHSTYLE": "true" if a.get("s3PathStyle") else "false"}
     c = lmb_container(v, "archiver", a, env, port, [("archiver-metrics", port, "TCP")],
-                      [{"name": "data", "mountPath": "/var/lib/lmb"}], external_driver=False, ready=False)
+                      [{"name": "data", "mountPath": "/var/lib/lmb"}], external_driver=False, ready=False,
+                      cluster_secret=False, rt_caps=False)
     c["env"].insert(0, {"name": "LMB_POD_INDEX", "valueFrom": {"fieldRef": {
         "fieldPath": "metadata.labels['apps.kubernetes.io/pod-index']"}}})
     c["env"].append({"name": "LMB_ARCHIVER_MEMBERDIRS", "value": member_dir(s, "$(LMB_POD_INDEX)")})
-    c["env"] += s3_secret_env(v)
+    c["env"] += s3_secret_env(v, "archiver")
     return c
 
 
-def s3_secret_env(v):
-    """S3 keys from the secret, optional: without them the AWS SDK default chain (IRSA, pod identity)."""
-    return [{"name": k, "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": key, "optional": True}}}
+def s3_secret_env(v, service):
+    """Per-service S3 keys from the secret, optional: without them the AWS SDK default chain (IRSA, pod identity)."""
+    return [{"name": k, "valueFrom": {"secretKeyRef": {"name": v["secretName"], "key": f"{service}-{key}", "optional": True}}}
             for k, key in (("LMB_S3_ACCESSKEY", "s3-access-key"), ("LMB_S3_SECRETKEY", "s3-secret-key"))]
 
 
@@ -388,7 +393,7 @@ def service_docs(site, v):
             a = v["archiver"]
             c["env"] += [{"name": "LMB_S3_REGION", "value": a["s3Region"]},
                          {"name": "LMB_S3_ENDPOINT", "value": a.get("s3Endpoint", "")},
-                         {"name": "LMB_S3_PATHSTYLE", "value": "true" if a.get("s3PathStyle") else "false"}] + s3_secret_env(v)
+                         {"name": "LMB_S3_PATHSTYLE", "value": "true" if a.get("s3PathStyle") else "false"}] + s3_secret_env(v, "posttrade")
         vols = [{"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "2Gi"}}] + extra_vols
         if not cfg.get("storage"):
             vols.append({"name": "scratch", "emptyDir": {"sizeLimit": "50Gi"}})

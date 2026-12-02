@@ -58,7 +58,7 @@ Stack: Java 21, Aeron Cluster + Archive 1.54, Agrona, SBE, Artio (FIX), grpc-jav
 | `ledger` | `io.lmb.ledger` | Cash, positions, average cost, realised and unrealised PnL per firm; nightly marks at the official close; daily statements (PostgreSQL and files). |
 | `replayer` | `io.lmb.replayer` | Shadow replayer (re-executes the log, compares hashes) and backtester. |
 | `objectstore` | `io.lmb.objectstore` | Write-once object store API (`putIfAbsent` by content SHA-256, head, list, get): S3 (AWS SDK v2; MinIO tested) and a local-directory implementation. Depends on no `lmb-*` module. |
-| `archiver` | `io.lmb.archiver` | Uploads each member's closed trading days (event stream; Raft log ranges and day snapshots next) to the Object Lock bucket `lmb-worm` and records them in the member's `archived.log`, which releases its purges. Reads member files offline; no Aeron. |
+| `archiver` | `io.lmb.archiver` | Uploads each member's closed trading days (event stream, Raft log ranges and day snapshots) to the Object Lock bucket `lmb-worm` and records them in the member's `archived.log`, which releases its purges. Reads member files offline; no Aeron. |
 | `tools` | `io.lmb.tools` | Load generator, latency probe, CLI clients, end-to-end tests. |
 | `dist` | - | Collects every jar into `dist/target/lmb/lib`. `scripts/lmb-run <main>` runs a service from it. |
 | `deploy/`, `scripts/` | - | Local run scripts, docker-compose for infrastructure, production manifests, monitoring. |

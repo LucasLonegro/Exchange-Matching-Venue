@@ -116,5 +116,26 @@ class ArchiveLedgerTest
         assertTrue(Files.readString(dir.resolve(ArchiveLedger.FILE_NAME)).endsWith("\n"));
         assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendSnapshot(dir, 1, "a b", SHA));
         assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendSnapshot(dir, 1, "k", "zz"));
+        assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendEvents(dir, 10, 5, "k", SHA));
+        assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendEvents(dir, -1, 5, "k", SHA));
+        assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendRaft(dir, 10, 10, "k", SHA));
+        assertThrows(IllegalArgumentException.class, () -> ArchiveLedger.appendSnapshot(dir, -1, "k", SHA));
+        assertEquals(20260105, l.lastArchivedDate());
+    }
+
+    @Test
+    void cacheReloadsOnAppend()
+    {
+        final ArchiveLedger.Cache cache = new ArchiveLedger.Cache(dir);
+        assertEquals(0, cache.read().lines());
+        ArchiveLedger.appendEvents(dir, 1, 10, "events/shard-0/20260105/1-10.events.gz", SHA);
+        final ArchiveLedger first = cache.read();
+        assertEquals(1, first.lines());
+        assertEquals(20260105, first.lastArchivedDate());
+        assertTrue(first == cache.read(), "unchanged file returns cached instance");
+        ArchiveLedger.appendEvents(dir, 11, 20, "events/shard-0/20260106/11-20.events.gz", SHA);
+        final ArchiveLedger second = cache.read();
+        assertEquals(2, second.lines());
+        assertEquals(20260106, second.lastArchivedDate());
     }
 }

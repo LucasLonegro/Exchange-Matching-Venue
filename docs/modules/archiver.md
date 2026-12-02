@@ -12,12 +12,9 @@ both, nothing depends on the archiver, so there is no cycle. No Aeron client or 
 ## Files read (read-only, offline; the member keeps running)
 
 Per member directory `<dataDir>/cluster-node/shard-S-member-M` (shard and member come from the name):
-* `events/segments.dat` (recordings and first eventSeq), `events/days.dat` (tradingDate, D), re-read every round.
-* `archive/archive.catalog` and the `.rec` files of the event recordings, through `ArchiveFiles`.
-* `archived.log` (`ArchiveLedger.read`), and lines appended to it (`ArchiveLedger.appendEvents`); the archiver is
-  its only writer.
-
-The `seg-*.idx` files are not used: a day is read from the start of its first recording.
+* `events/segments.dat` (recordings and first eventSeq), `events/days.dat` (tradingDate, D), `events/seg-*.idx` (last checkpoint per closed segment), `day-snapshots.txt`, `cluster/recording.log`, re-read every round.
+* `archive/archive.catalog` and the `.rec` files of the event, Raft log and snapshot recordings, through `ArchiveFiles`.
+* `archived.log` (`ArchiveLedger.read`), and lines appended to it (`ArchiveLedger.appendEvents`, `appendRaft`, `appendSnapshot`); the archiver is its only writer.
 
 ## Units
 
@@ -38,7 +35,7 @@ skipped. A run starting at D_prev+1 is dated by D_prev's DayRolled (`00000000` b
 unit waits (WARN once). Reading follows the segments, drops duplicates, requires the run contiguous and, when it
 ends at D, the event at D to be the `DayRolled` named in `days.dat`; anything else (a recording gone,
 a purge or roll in progress, a torn index) is a `SourceChangedException`: the unit is skipped this round
-(`lmb_archiver_source_changed`) and the later units of the member still go.
+(`lmb_archiver_source_changed_total`) and the later units of the member still go.
 
 `RaftLogs`: purge points are the day snapshots of `day-snapshots.txt` that `recording.log` confirms (valid CM and
 service SNAPSHOT entries, recordings present; the `LogPurger` rule). Ranges `[logStart, P1), [P1, P2), ...` between
@@ -80,10 +77,10 @@ level. Raw `.rec` bytes would differ (frame session/term ids, the snapshot publi
 positions, messages and the recording.log term ids/bases. A re-seeded member's seeded snapshot is `ALREADY_PRESENT`.
 
 Per unit: build `<tmpDir>/unit-*.tmp` (gzip, sha of the uncompressed bytes), `putIfAbsent`, then:
-`UPLOADED` / `ALREADY_PRESENT` -> `events <first> <last> <key> <sha>` appended to the member's `archived.log`
-(which releases the purge gate); `CONFLICT` -> ERROR naming both shas, `lmb_archiver_conflicts`, no ledger line
-(the member keeps the events), next unit. The tmp file is deleted in every case; leftovers of a crash are deleted
-at start.
+`UPLOADED` / `ALREADY_PRESENT` -> confirmation line (`events`, `raft`, or `snapshot`) appended to the member's
+`archived.log` (which releases the purge gate); `CONFLICT` -> ERROR naming both shas, `lmb_archiver_conflicts_total`,
+no ledger line (the member keeps this data), next unit. The tmp file is deleted in every case; leftovers of a crash
+are deleted at start.
 
 ## Loop
 

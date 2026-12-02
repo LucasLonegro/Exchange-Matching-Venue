@@ -691,10 +691,10 @@ hand; every component comes back at the next trading day by itself:
   drop copy catch-up) or at the day start (gateway, market data), records the gap and goes on. Purged events are
   not backfilled. A member purges only ranges the archiver confirmed (`requireArchived=true`), so every purged
   event is in bucket `lmb-worm`, key `events/shard-<S>/<yyyymmdd>/<firstSeq>-<lastSeq>.events.gz` (`<yyyymmdd>` =
-  the trading day; normally one object per shard and day, covering `[D_prev+1 .. D]`). The Raft log of that day goes
-  under `raftlog/shard-<S>/<yyyymmdd>/` (archiver stage in progress: until it lands the Raft log is held, never
-  purged). Fetch a day with 4.11 ("Reading a day"); no consumer reads the bucket back
-  (section 10). With the gate off (`requireArchived=false`: tests, the soak) purged events exist nowhere.
+  the trading day; normally one object per shard and day, covering `[D_prev+1 .. D]`). The Raft log and day snapshots
+  of that day go under `raftlog/shard-<S>/<yyyymmdd>/`. Fetch a day with 4.11 ("Reading a day"); no live consumer
+  reopens from the bucket yet (section 10). With the gate off (`requireArchived=false`: tests) purged events exist
+  nowhere.
 
 | Alert (severity) | Means | Check | Do |
 |---|---|---|---|
@@ -735,11 +735,8 @@ per shard = one unit):
 | `raftlog/shard-<S>/<yyyymmdd>/snapshot-<logPosition>.gz` | that day snapshot's service and consensus-module recordings |
 
 Every object carries user metadata `content-sha256` (SHA-256 of the **uncompressed** content) plus `kind`, `shard`,
-`trading-date` and the range. Events are identical on every member, so every member's archiver tries every unit: the
-first uploads, the others get `ALREADY_PRESENT` and write their own ledger line. The `raftlog/` units are the
-archiver's next stage (in progress; if their content differs between members, their keys gain a `member-<M>/` level
-and archiver.md says so). Until they land, every member's Raft log purge stays held: the disk grows by each day's
-log, and `lmb_cluster_log_purge_held_bytes` > 0 is expected.
+`trading-date` and the range. Events, Raft log ranges and day snapshots are identical across members, so every member's
+archiver tries every unit: the first uploads, the others get `ALREADY_PRESENT` and write their own ledger line.
 
 Health (labels `shard`, `member`): `lmb_archiver_last_archived_date` (yyyymmdd) is the previous trading date by
 the end of the window; `lmb_archiver_pending_units` is 0 after the window; `lmb_archiver_last_success_timestamp_seconds`
@@ -752,7 +749,7 @@ moves each night; `lmb_archiver_failures_total`, `_conflicts_total`, `_source_ch
 | `LmbArchiverBehind`, `LmbArchiverDayNotArchived`: `lmb_archiver_last_success_timestamp_seconds` old, `lmb_archiver_pending_units` > 0 after the window, no scrape | archiver down or behind | `systemctl status lmb-archiver`, `journalctl -u lmb-archiver`, `lmb_archiver_in_window`, `_source_changed_total` | start it; it restarts forever on its own. A missed night is caught up the next one (oldest first). To catch up now: `LMB_ARCHIVER_WINDOW=` (empty = always) in `/etc/lmb/instances/archiver-0.env`, `systemctl restart lmb-archiver`, remove the line and restart once `pending_units` is 0 (uploads are `Nice`/idle IO, but they read the disk during trading) |
 | `LmbArchiverFailing`: `lmb_archiver_failures_total` rising, `lmb_archiver_backoff_seconds` > 0 | store errors (credentials, endpoint, network, bucket); the round stops and retries with backoff (5 s doubling to 300 s); the process never exits | archiver WARN `archive store error; retrying in N s`; the cause names `bucket/key`: `access denied (check credentials...)` = key, secret, policy or the bucket's region; a timeout or connection refused = endpoint or network; a signature / `RequestTimeTooSkewed` error = the VM's clock. Reproduce with the archiver's key (below: `aws s3 ls s3://lmb-worm/`) | fix the key (rotation below), `/etc/lmb/s3.env` (endpoint off the VM, region, path style) or the network, then `systemctl restart lmb-archiver` (env files are read at start). Nothing is lost meanwhile: purges wait |
 | `LmbArchiveConflict` (page): `lmb_archiver_conflicts_total` > 0 | an object already exists under the unit's key with another `content-sha256`; no ledger line, so the member keeps that range (safe) and goes on with later days | archiver ERROR naming both shas and the member. Every member conflicts: the object came from elsewhere (another venue or a test writing to the same bucket, a manual upload). All members but one: the one whose upload made the object (archiver log) diverges: replayer divergence, `VerifyMain` on a copy of its dir (4.3) | a diverging member is a bug: keep its data, replace it (4.5). A wrong object: copy it aside, delete it (GOVERNANCE: `aws s3api delete-object --bucket lmb-worm --key <key> --version-id <v> --bypass-governance-retention` with an admin key, never the archiver's); the next round uploads the right one. Under COMPLIANCE it cannot be deleted: that range stays held on the members; escalate |
-| `LmbPurgeHeld`: `lmb_cluster_purge_held_segments` > 0 or `lmb_cluster_log_purge_held_bytes` growing for days, disk filling | a purge waits for the bucket | node WARN once per roll naming the held ranges and `archived.log`; `tail <memberDir>/archived.log`; the archiver rows above; archiver WARN `events [a..b] wait: the trading date of that day is unknown here` (a member holding only part of its oldest day needs a peer's object for the date); snapshots outside `day-snapshots.txt` (periodic or manual) are never purged | fix the archiver; the next pass purges. Raft log held until the `raftlog/` stage lands: expected (budget it). Last resort when the disk will fill before the bucket is back: add disk. `requireArchived=false` on the members (rolling restart, 4.3) purges days that are **not** in the bucket: they are then lost for good; set it back to true at once |
+| `LmbPurgeHeld`: `lmb_cluster_purge_held_segments` > 0 or `lmb_cluster_log_purge_held_bytes` growing for days, disk filling | a purge waits for the bucket | node WARN once per roll naming the held ranges and `archived.log`; `tail <memberDir>/archived.log`; the archiver rows above; archiver WARN `events [a..b] wait: the trading date of that day is unknown here` (a member holding only part of its oldest day needs a peer's object for the date); periodic/manual snapshots outside `day-snapshots.txt` wait until the archived Raft log covers `[logPosition, keep)` | fix the archiver; the next pass purges. Last resort when the disk will fill before the bucket is back: add disk. `requireArchived=false` on the members (rolling restart, 4.3) purges days that are **not** in the bucket: they are then lost for good; set it back to true at once |
 
 **Reading a day from the bucket** (an audit, a lost consumer, a replay by hand). With the archiver's key, read-only
 use is safe (it cannot delete):
@@ -771,16 +768,16 @@ gunzip -c day/<first>-<last>.events.gz | sha256sum                             #
 
 Locally (lite) the same objects are plain files: `data/local/s3/lmb-worm/<key>` with `<key>.meta` (the sha);
 `--full`: `mc alias set lmb http://127.0.0.1:9002 lmb-local lmb-local-secret`. The Raft log of a day is under
-`raftlog/shard-<S>/<yyyymmdd>/` the same way. Decoding: the events format is above (Java:
-`io.lmb.archiver.EventDayFormat.Reader`; no CLI). Nothing replays a day from the bucket into a consumer, a member or
-`VerifyMain` yet (section 10): put back by hand only what you can read.
+`raftlog/shard-<S>/<yyyymmdd>/` the same way. Decoding and read-back: Java `io.lmb.archiver.EventDayFormat.Reader`,
+`RaftLogFormat`, and `ArchiveReplay.verify` (no CLI yet). No live consumer reopens from the bucket and no tool restores
+a member from it yet (section 10).
 
 **Credential rotation** (one key per service; the archiver's on `lmb-worm`, post-trade's on `lmb-exports`):
 create the new key with the same policy; write it to `/etc/lmb/archiver.env` (or `posttrade.env`,
 `LMB_S3_ACCESSKEY`/`LMB_S3_SECRETKEY`); `systemctl restart lmb-archiver` (any time: an upload cut short is redone,
 answered `ALREADY_PRESENT` if it had landed) or `systemctl restart lmb@posttrade-0` (after the close: drop copy
 sessions reconnect; sinks resume from their cursors); check `lmb_archiver_failures_total` /
-`lmb_posttrade_export_failures` stay flat over the next round or pass; then revoke the old key. An endpoint or
+`lmb_posttrade_export_failures_total` stay flat over the next round or pass; then revoke the old key. An endpoint or
 provider change is the same with `/etc/lmb/s3.env` (the new bucket must already hold what the members purge
 against: copy the old bucket first, or the members' `archived.log` lines point at objects that are gone).
 
@@ -804,7 +801,7 @@ day plus a tape to bucket `lmb-exports` (`lmb.posttrade.export.enabled=true` in 
   Done dates: `pt_export_day(trading_date, trades, fills, firms, exported_ts_ns)`.
 - **Health** (alerts `LmbTradeExportBehind`, `LmbTradeExportFailing`, `LmbTradeExportConflict`; `LmbTradeStorePurgeable`
   is info only while the purge is off). `lmb_posttrade_export_last_date` = the previous trading date after the roll;
-  `lmb_posttrade_export_pending_days` 0; `lmb_posttrade_export_failures` and `_export_conflicts` flat. Failures
+  `lmb_posttrade_export_pending_days` 0; `lmb_posttrade_export_failures_total` and `_export_conflicts_total` flat. Failures
   (bucket, credentials, database): WARN, the pass stops and retries (1 s doubling to 5 min); fix as in 4.11
   (post-trade's key in `/etc/lmb/posttrade.env`). A conflict (the key exists with other content): ERROR once per key,
   the date stays not done (retried each pass, its rows never purged), later dates go on.
@@ -827,12 +824,12 @@ every shipped profile) nothing is deleted: INFO `trade store retention disabled 
 and `lmb_posttrade_store_purgeable_rows`. To enable it later:
 
 1. Check every purgeable date is in the bucket: `SELECT * FROM pt_export_day ORDER BY trading_date` and
-   `aws s3 ls --recursive s3://lmb-exports/trades/` (keys and sizes); `lmb_posttrade_export_conflicts` flat.
+   `aws s3 ls --recursive s3://lmb-exports/trades/` (keys and sizes); `lmb_posttrade_export_conflicts_total` flat.
 2. Take a dump first (`lmb-hosted-pgdump.service`, 2.5).
 3. `lmb.posttrade.tradestore.purgeEnabled=true` in the topology (hosted: `topology-hosted.properties`; `check.py`
    then warns), `systemctl restart lmb@posttrade-0` after the close.
 4. The next pass deletes, one transaction per date, the `pt_trade`/`pt_fill` rows of the purgeable dates (INFO
-   `trade store retention: deleted trading date D (...)`, `lmb_posttrade_store_purged_rows`). Never `pt_cursor`,
+   `trade store retention: deleted trading date D (...)`, `lmb_posttrade_store_purged_rows_total`). Never `pt_cursor`,
    `pt_gap`, `pt_export_day`, the files, the ledger's tables or the event stream. Afterwards the files are the only
    copy of those fills (drop copy catch-up reads the event stream, not the store).
 
@@ -1065,16 +1062,12 @@ must be measured on the target hardware.
    reset) and prunes day files from outside. Request in-process bounds (Artio archive pruning below the oldest
    resendable position, a surveillance retention key) so a crash restart and the nightly reset are the same path.
 10. **S3 archive and trade files (4.11, 4.12).**
-    - Raft log ranges and day snapshots (`raftlog/...`) are not archived yet: under `requireArchived=true` every
-      member's Raft log purge stays held and the disk grows by each day's log until that stage lands
-      (`lmb_cluster_log_purge_held_bytes` > 0 everywhere, so a "purge held" alert fires for real meanwhile).
-    - No replay from S3: nothing reads `lmb-worm` back (no consumer reopens from the bucket, no member restore, no
-      `VerifyMain` or replayer input, no CLI to decode an `.events.gz`); a lost consumer's purged range is in the bucket
-      but must be read by hand (4.11).
+    - No consumer reopen / member restore / CLI from S3: `ArchiveReplay.verify` replays a shard from `lmb-worm` in
+      Java, but there is no CLI (`VerifyMain` does not take a bucket yet), no consumer reopens from the bucket, and
+      no tool restores a member from it; a lost consumer's purged range is in the bucket but must be read by hand (4.11).
     - Presigned download URLs of the trade files for clients are not done (`objectstore` has no presign).
     - A member that holds only part of its oldest day waits for a peer's object to learn its date; if no member
-      holds the whole day, that range is never archived nor purged. Snapshots outside `day-snapshots.txt`
-      (periodic, manual) are never purged.
+      holds the whole day, that range is never archived nor purged.
     - A conflict needs an operator; under COMPLIANCE a wrong object cannot be removed and the range stays held.
     - Trade files: a shard that stops rolling holds every later export (and so retention) back; the exporter fails
       (WARN, counted) until the trade store sink has opened once; a shard added later is not seen until the store

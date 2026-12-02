@@ -17,6 +17,7 @@ public final class ObjectStores
 {
     private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern META_KEY = Pattern.compile("[a-z0-9][a-z0-9-]*");
+    private static final Pattern BUCKET = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9._-]*");
 
     private ObjectStores()
     {
@@ -79,6 +80,14 @@ public final class ObjectStores
         }
     }
 
+    static void checkBucket(final String bucket)
+    {
+        if (bucket == null || !BUCKET.matcher(bucket).matches())
+        {
+            throw new IllegalArgumentException("bad bucket name: " + bucket);
+        }
+    }
+
     static void checkPut(final String key, final String contentSha256, final Map<String, String> metadata)
     {
         checkKey(key);
@@ -86,11 +95,21 @@ public final class ObjectStores
         {
             throw new IllegalArgumentException("contentSha256 must be 64 lower-case hex chars, key " + key);
         }
-        for (final String k : metadata.keySet())
+        if (metadata == null)
         {
-            if (!META_KEY.matcher(k).matches() || k.equals(ObjectStore.CONTENT_SHA256))
+            throw new IllegalArgumentException("metadata must not be null for key " + key);
+        }
+        for (final Map.Entry<String, String> e : metadata.entrySet())
+        {
+            final String k = e.getKey();
+            final String v = e.getValue();
+            if (k == null || !META_KEY.matcher(k).matches() || k.equals(ObjectStore.CONTENT_SHA256))
             {
                 throw new IllegalArgumentException("bad metadata key '" + k + "' for key " + key);
+            }
+            if (v == null || v.indexOf('\r') >= 0 || v.indexOf('\n') >= 0)
+            {
+                throw new IllegalArgumentException("bad metadata value for '" + k + "' on key " + key);
             }
         }
     }

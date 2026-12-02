@@ -13,10 +13,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -81,20 +79,18 @@ public final class RaftLogs implements UnitSource
         }
         final TreeMap<Long, Integer> days;
         final long logStart;
-        final List<Long> logRecordings = new ArrayList<>();
+        final List<RaftLogReader.Term> allTerms;
         final List<RaftLogFormat.TermBase> terms = new ArrayList<>();
         final Map<Long, Map<Integer, RaftLogReader.Snapshot>> snapshots = new TreeMap<>();
         try (RaftLogReader log = RaftLogReader.open(member.path().toFile()))
         {
             days = readDaySnapshots(member.path());
             logStart = log.startPosition();
-            final Set<Long> ids = new LinkedHashSet<>();
-            for (final RaftLogReader.Term t : log.terms())
+            allTerms = log.terms();
+            for (final RaftLogReader.Term t : allTerms)
             {
-                ids.add(t.recordingId());
                 terms.add(new RaftLogFormat.TermBase(t.leadershipTermId(), t.termBaseLogPosition()));
             }
-            logRecordings.addAll(ids);
             for (final RaftLogReader.Snapshot s : log.snapshots())
             {
                 snapshots.computeIfAbsent(s.logPosition(), k -> new TreeMap<>()).put(s.serviceId(), s);
@@ -135,7 +131,7 @@ public final class RaftLogs implements UnitSource
                 {
                     final Map.Entry<Long, Integer> at = cuts.floorEntry(start); // none on a re-seeded member: 0
                     units.add(new Range(member, at == null ? 0 : at.getValue(), start, end,
-                        termsIn(terms, start, end), logRecordings));
+                        termsIn(terms, start, end), allTerms));
                 }
                 start = end;
             }
@@ -205,17 +201,17 @@ public final class RaftLogs implements UnitSource
         private final long start;
         private final long end;
         private final List<RaftLogFormat.TermBase> terms;
-        private final List<Long> recordings;
+        private final List<RaftLogReader.Term> allTerms;
 
         Range(final MemberDir member, final int tradingDate, final long start, final long end,
-            final List<RaftLogFormat.TermBase> terms, final List<Long> recordings)
+            final List<RaftLogFormat.TermBase> terms, final List<RaftLogReader.Term> allTerms)
         {
             this.member = member;
             this.tradingDate = tradingDate;
             this.start = start;
             this.end = end;
             this.terms = terms;
-            this.recordings = recordings;
+            this.allTerms = allTerms;
         }
 
         @Override
@@ -261,37 +257,54 @@ public final class RaftLogs implements UnitSource
             this.writeFailure = null;
             RaftLogFormat.writeRangeHeader(out, new RaftLogFormat.RangeHeader(member.shardId(), tradingDate, start, end, terms));
             final ArchiveFiles archive = new ArchiveFiles(member.path().resolve("archive").toFile());
-            final long[] reached = { start };
-            final boolean[] overshoot = { false };
+            long reached = start;
             try
             {
-                for (final long id : recordings)
+                for (int i = 0; i < allTerms.size() && reached < end; i++)
                 {
-                    final ArchiveFiles.Recording r = archive.recording(id);
-                    if (r == null || (r.stopPosition() != AeronArchive.NULL_POSITION && r.stopPosition() <= reached[0]))
+                    final RaftLogReader.Term t = allTerms.get(i);
+                    final long termStart = t.termBaseLogPosition();
+                    final long termEnd = t.ended() ? t.logPosition() :
+                        (i + 1 < allTerms.size() ? allTerms.get(i + 1).termBaseLogPosition() : end);
+                    if (termEnd <= reached)
                     {
                         continue;
                     }
-                    if (r.startPosition() >= end || reached[0] >= end)
+                    if (termStart >= end)
                     {
                         break;
                     }
-                    try (ArchiveFiles.Cursor c = archive.cursor(id, Math.max(reached[0], r.startPosition())))
+                    if (termStart > reached)
                     {
-                        while (reached[0] < end && !overshoot[0] && writeFailure == null && c.next((buffer, offset, length, position) ->
-                        {
-                            if (position > end)
-                            {
-                                overshoot[0] = true;
-                                return;
-                            }
-                            write(entryPrefix(position, length), buffer, offset, length);
-                            reached[0] = position;
-                        }))
+                        throw new SourceChangedException(this + ": gap between " + reached + " and term " +
+                            t.leadershipTermId() + " base " + termStart);
+                    }
+                    final long spanEnd = Math.min(termEnd, end);
+                    final ArchiveFiles.Recording r = archive.recording(t.recordingId());
+                    if (r == null)
+                    {
+                        throw new SourceChangedException(this + ": log recording " + t.recordingId() + " is gone");
+                    }
+                    if (r.startPosition() > reached)
+                    {
+                        throw new SourceChangedException(this + ": log recording " + t.recordingId() +
+                            " starts at " + r.startPosition() + ", after " + reached);
+                    }
+                    try (ArchiveFiles.Cursor c = archive.cursor(t.recordingId(), reached))
+                    {
+                        while (c.position() < spanEnd && writeFailure == null && c.next(spanEnd, (buffer, offset, length, position) ->
+                            write(entryPrefix(position, length), buffer, offset, length)))
                         {
                             // delivered one message
                         }
+                        rethrow();
+                        if (c.position() != spanEnd)
+                        {
+                            throw new SourceChangedException(this + ": log recording " + t.recordingId() +
+                                " reads to " + c.position() + ", not to " + spanEnd);
+                        }
                     }
+                    reached = spanEnd;
                 }
             }
             catch (final RuntimeException e)
@@ -300,9 +313,9 @@ public final class RaftLogs implements UnitSource
                 throw new SourceChangedException(this + ": " + e, e);
             }
             rethrow();
-            if (overshoot[0] || reached[0] != end)
+            if (reached != end)
             {
-                throw new SourceChangedException(this + ": the log reads to " + reached[0] + ", not to " + end);
+                throw new SourceChangedException(this + ": the log reads to " + reached + ", not to " + end);
             }
         }
 

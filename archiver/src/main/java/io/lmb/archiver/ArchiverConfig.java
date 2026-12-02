@@ -17,6 +17,8 @@ public final class ArchiverConfig
     public int instance;
     /** Member directories served; see {@link #load}. */
     public List<MemberDir> memberDirs = new ArrayList<>();
+    /** Directory to rescan each round when {@code lmb.archiver.memberDirs} was left empty; null when explicit. */
+    public Path scanDir;
     public String bucket = "lmb-worm";
     public long pollMs = 60_000;
     public ArchiveWindow window = ArchiveWindow.parse("", ZoneId.of("Europe/Paris"));
@@ -43,7 +45,8 @@ public final class ArchiverConfig
         final String dirs = t.get("lmb.archiver.memberDirs", "").trim();
         if (dirs.isEmpty())
         {
-            c.memberDirs = scan(dataDir.resolve("cluster-node"));
+            c.scanDir = dataDir.resolve("cluster-node");
+            c.memberDirs = scan(c.scanDir);
         }
         else
         {
@@ -65,7 +68,8 @@ public final class ArchiverConfig
             .toAbsolutePath();
         c.stopTimeoutMs = t.getLong("lmb.archiver.stopTimeoutSec", 30) * 1000;
         c.bindHost = t.get("lmb.archiver.bindHost", c.bindHost);
-        c.metricsPort = t.getInt("lmb.archiver.metricsPort", 9830) + instance;
+        final int basePort = t.getInt("lmb.archiver.metricsPort", 9830);
+        c.metricsPort = basePort > 0 ? basePort + instance : 0;
         if (c.pollMs <= 0 || c.backoffMs <= 0 || c.maxBackoffMs < c.backoffMs)
         {
             throw new IllegalArgumentException("lmb.archiver.pollSec, backoffSec must be > 0 and maxBackoffSec >= backoffSec");

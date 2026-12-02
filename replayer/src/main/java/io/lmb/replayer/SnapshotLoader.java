@@ -151,6 +151,10 @@ public final class SnapshotLoader
             }
             else if (type == TYPE_END)
             {
+                if (length < 8)
+                {
+                    throw new IllegalStateException("snapshot END message truncated: length " + length);
+                }
                 final int count = buffer.getInt(offset + 4, ByteOrder.LITTLE_ENDIAN);
                 if (count != chunks)
                 {

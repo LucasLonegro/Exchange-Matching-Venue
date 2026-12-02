@@ -32,9 +32,9 @@ last_seq, first_seq, detected_ts_ns)` in the transaction of the cursor that move
   `trading-date`, `rows`; `ALREADY_PRESENT` counts as done, so a re-run is idempotent. Then one
   `pt_export_day(trading_date, trades, fills, firms, exported_ts_ns)` row. Date 0 exports as `trades/00000000/`.
   Dates without rows have no files.
-- Store errors (or the database down): WARN, `lmb_posttrade_export_failures`, the pass stops (later dates wait, order is
+- Store errors (or the database down): WARN, `lmb_posttrade_export_failures_total`, the pass stops (later dates wait, order is
   kept) and the next pass comes after a backoff (1 s doubling to 5 min, then `intervalMs` again). Never a sink failure.
-- `CONFLICT` (the key exists with other content): ERROR once per key per process, `lmb_posttrade_export_conflicts`,
+- `CONFLICT` (the key exists with other content): ERROR once per key per process, `lmb_posttrade_export_conflicts_total`,
   the date is not done (retried each pass, its rows are never purged) and the pass goes on with later dates.
 - Firm file columns: `time_utc,ts_ns,shard,symbol_id,side,price_cents,quantity,cl_ord_id,exec_id,liquidity`
   (`time_utc` ISO-8601 UTC with nanoseconds, side `B`/`S`, liquidity `M`/`T`/`A`/`N`), ordered by ts_ns, shard,
@@ -45,7 +45,7 @@ last_seq, first_seq, detected_ts_ns)` in the transaction of the cursor that move
   `retentionDays` calendar days before the latest trading date in the store (max `pt_cursor.trading_date`; not the
   wall clock, so a stopped venue deletes nothing; date 0 is purgeable once exported). `purgeEnabled=true`: its
   `pt_trade`/`pt_fill` rows are deleted, one transaction per date (never `pt_cursor`, `pt_gap`, `pt_export_day`),
-  INFO, `lmb_posttrade_store_purged_rows`. `false` (default, every profile): INFO once per trading day with the dates
+  INFO, `lmb_posttrade_store_purged_rows_total`. `false` (default, every profile): INFO once per trading day with the dates
   and row counts that would go, and `lmb_posttrade_store_purgeable_rows`.
 
 ## Classes
@@ -150,8 +150,8 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.surveillance.checkpointIntervalMs` | 1000 | flush / fsync / Kafka cursor interval |
 
 ## Metrics (trade store export and retention)
-`lmb_posttrade_export_failures` (failed passes), `_export_conflicts`, `_export_files` (uploaded), `_export_last_date`
-(yyyymmdd), `_export_pending_days` (over, not exported), `lmb_posttrade_store_purged_rows`,
+`lmb_posttrade_export_failures_total` (failed passes), `_export_conflicts_total`, `_export_files_total` (uploaded), `_export_last_date`
+(yyyymmdd), `_export_pending_days` (over, not exported), `lmb_posttrade_store_purged_rows_total`,
 `lmb_posttrade_store_purgeable_rows` (with `purgeEnabled=false`).
 
 ## Running

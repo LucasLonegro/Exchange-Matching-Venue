@@ -16,6 +16,7 @@ import re
 import socket
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -266,8 +267,7 @@ def check_s3(props):
         if not endpoint:
             warnings.append(f"s3: LMB_S3_ENDPOINT unset in {path} (AWS default for the region); set it explicitly")
             continue
-        host = re.sub(r"^\w+://", "", endpoint).split("/")[0]
-        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        host = urlparse(endpoint if "://" in endpoint else f"http://{endpoint}").hostname or ""
         if LOCAL_HOSTS.match(host) or host.lower() in me:
             warnings.append(f"s3: LMB_S3_ENDPOINT={endpoint} in {path} is this VM; the archive must be off it")
 

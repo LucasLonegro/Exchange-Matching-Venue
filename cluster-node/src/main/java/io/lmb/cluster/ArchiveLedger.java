@@ -7,17 +7,21 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -38,7 +42,11 @@ public final class ArchiveLedger
     private static final Logger LOG = LoggerFactory.getLogger(ArchiveLedger.class);
     public static final String FILE_NAME = "archived.log";
     private static final Pattern SHA256 = Pattern.compile("[0-9a-fA-F]{64}");
+    private static final Pattern KEY_DATE = Pattern.compile("/(\\d{8})/");
+    private static final int MAX_WARNED = 10_000;
     private static final Set<String> WARNED = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<Path, ReentrantLock> APPEND_LOCKS = new ConcurrentHashMap<>();
+    public static final ArchiveLedger EMPTY = new ArchiveLedger(List.of(), List.of(), Set.of(), 0, 0, 0, 0);
 
     /** Merged inclusive event ranges {first, last}, ascending, disjoint and not adjacent. */
     private final long[][] events;
@@ -47,15 +55,71 @@ public final class ArchiveLedger
     private final Set<Long> snapshots;
     private final int lines;
     private final int malformed;
+    private final int maxDate;
+    private final long lastModifiedMs;
 
     private ArchiveLedger(final List<long[]> events, final List<long[]> raft, final Set<Long> snapshots,
-        final int lines, final int malformed)
+        final int lines, final int malformed, final int maxDate, final long lastModifiedMs)
     {
         this.events = merge(events, 1);
         this.raft = merge(raft, 0);
         this.snapshots = snapshots;
         this.lines = lines;
         this.malformed = malformed;
+        this.maxDate = maxDate;
+        this.lastModifiedMs = lastModifiedMs;
+    }
+
+    /**
+     * Caches the parsed {@link ArchiveLedger} for one member directory, re-reading only when {@code archived.log}'s
+     * size or modification time changes. Not thread-safe (one per polling thread).
+     */
+    public static final class Cache
+    {
+        private final Path memberDir;
+        private final Path file;
+        private long cachedSize = -1;
+        private long cachedMtimeNs = Long.MIN_VALUE;
+        private ArchiveLedger cached = EMPTY;
+
+        public Cache(final Path memberDir)
+        {
+            this.memberDir = memberDir;
+            this.file = memberDir.resolve(FILE_NAME);
+        }
+
+        public ArchiveLedger read()
+        {
+            try
+            {
+                final BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+                final long size = attrs.size();
+                final long mtimeNs = attrs.lastModifiedTime().toInstant().getEpochSecond() * 1_000_000_000L +
+                    attrs.lastModifiedTime().toInstant().getNano();
+                if (size == cachedSize && mtimeNs == cachedMtimeNs)
+                {
+                    return cached;
+                }
+                final ArchiveLedger next = ArchiveLedger.read(memberDir);
+                cached = next;
+                cachedSize = size;
+                cachedMtimeNs = mtimeNs;
+                return next;
+            }
+            catch (final NoSuchFileException e)
+            {
+                cached = EMPTY;
+                cachedSize = -1;
+                cachedMtimeNs = Long.MIN_VALUE;
+                return EMPTY;
+            }
+            catch (final IOException e)
+            {
+                cachedSize = -1;
+                cachedMtimeNs = Long.MIN_VALUE;
+                return ArchiveLedger.read(memberDir);
+            }
+        }
     }
 
     /** Reads {@code <memberDir>/archived.log}; a missing or unreadable file is an empty ledger. */
@@ -63,27 +127,31 @@ public final class ArchiveLedger
     {
         final Path file = memberDir.resolve(FILE_NAME);
         final byte[] bytes;
+        final long mtimeMs;
         try
         {
+            final BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+            mtimeMs = attrs.lastModifiedTime().toMillis();
             bytes = Files.readAllBytes(file);
         }
         catch (final NoSuchFileException e)
         {
-            return new ArchiveLedger(List.of(), List.of(), Set.of(), 0, 0);
+            return EMPTY;
         }
         catch (final IOException e)
         {
-            if (WARNED.add(file + ": " + e))
+            if (warnOnce(file + ": " + e))
             {
                 LOG.warn("cannot read {} (nothing counts as archived): {}", file, e.toString());
             }
-            return new ArchiveLedger(List.of(), List.of(), Set.of(), 0, 0);
+            return EMPTY;
         }
         final List<long[]> events = new ArrayList<>();
         final List<long[]> raft = new ArrayList<>();
         final Set<Long> snapshots = new HashSet<>();
         int lines = 0;
         int malformed = 0;
+        final int[] maxDate = { 0 };
         int from = 0;
         int lineNo = 0;
         for (int i = 0; i < bytes.length; i++)
@@ -95,24 +163,34 @@ public final class ArchiveLedger
             lineNo++;
             final String line = new String(bytes, from, i - from, StandardCharsets.UTF_8);
             from = i + 1;
-            if (parse(line, events, raft, snapshots))
+            if (parse(line, events, raft, snapshots, maxDate))
             {
                 lines++;
             }
             else
             {
                 malformed++;
-                if (WARNED.add(file + ":" + lineNo + ":" + line))
+                if (warnOnce(file + ":" + lineNo + ":" + line))
                 {
                     LOG.warn("{} line {} is malformed and ignored: '{}'", file, lineNo, line);
                 }
             }
         }
-        return new ArchiveLedger(events, raft, snapshots, lines, malformed);
+        return new ArchiveLedger(events, raft, snapshots, lines, malformed, maxDate[0], mtimeMs);
+    }
+
+    private static boolean warnOnce(final String key)
+    {
+        if (WARNED.size() >= MAX_WARNED)
+        {
+            return false;
+        }
+        return WARNED.add(key);
     }
 
     private static boolean parse(
-        final String line, final List<long[]> events, final List<long[]> raft, final Set<Long> snapshots)
+        final String line, final List<long[]> events, final List<long[]> raft, final Set<Long> snapshots,
+        final int[] maxDate)
     {
         final String[] t = line.split(" ", -1);
         try
@@ -127,6 +205,7 @@ public final class ArchiveLedger
                         if (first >= 0 && last >= first)
                         {
                             events.add(new long[]{ first, last });
+                            recordDate(t[3], maxDate);
                             return true;
                         }
                     }
@@ -136,9 +215,10 @@ public final class ArchiveLedger
                     {
                         final long start = Long.parseLong(t[1]);
                         final long end = Long.parseLong(t[2]);
-                        if (start >= 0 && end >= start)
+                        if (start >= 0 && end > start)
                         {
                             raft.add(new long[]{ start, end });
+                            recordDate(t[3], maxDate);
                             return true;
                         }
                     }
@@ -150,6 +230,7 @@ public final class ArchiveLedger
                         if (position >= 0)
                         {
                             snapshots.add(position);
+                            recordDate(t[2], maxDate);
                             return true;
                         }
                     }
@@ -161,6 +242,15 @@ public final class ArchiveLedger
         catch (final NumberFormatException e)
         {
             return false;
+        }
+    }
+
+    private static void recordDate(final String key, final int[] maxDate)
+    {
+        final Matcher m = KEY_DATE.matcher(key);
+        if (m.find())
+        {
+            maxDate[0] = Math.max(maxDate[0], Integer.parseInt(m.group(1)));
         }
     }
 
@@ -178,7 +268,7 @@ public final class ArchiveLedger
         for (final long[] r : sorted)
         {
             final long[] lastRange = out.isEmpty() ? null : out.get(out.size() - 1);
-            if (lastRange != null && r[0] <= lastRange[1] + gap)
+            if (lastRange != null && r[0] - gap <= lastRange[1])
             {
                 lastRange[1] = Math.max(lastRange[1], r[1]);
             }
@@ -238,10 +328,26 @@ public final class ArchiveLedger
         return malformed;
     }
 
+    /** Highest YYYYMMDD date seen in confirmed keys, or 0 if none. */
+    public int lastArchivedDate()
+    {
+        return maxDate;
+    }
+
+    /** Last modified time of archived.log in epoch ms, or 0 if absent. */
+    public long lastModifiedMs()
+    {
+        return lastModifiedMs;
+    }
+
     /** Appends {@code events <firstSeq> <lastSeq> <key> <sha256>} (archiver only). */
     public static void appendEvents(
         final Path memberDir, final long firstSeq, final long lastSeq, final String key, final String contentSha256)
     {
+        if (firstSeq < 0 || lastSeq < firstSeq)
+        {
+            throw new IllegalArgumentException("bad event range [" + firstSeq + ", " + lastSeq + "]");
+        }
         append(memberDir, "events " + firstSeq + " " + lastSeq, key, contentSha256);
     }
 
@@ -249,6 +355,10 @@ public final class ArchiveLedger
     public static void appendRaft(
         final Path memberDir, final long startPosition, final long endPosition, final String key, final String contentSha256)
     {
+        if (startPosition < 0 || endPosition <= startPosition)
+        {
+            throw new IllegalArgumentException("bad raft range [" + startPosition + ", " + endPosition + ")");
+        }
         append(memberDir, "raft " + startPosition + " " + endPosition, key, contentSha256);
     }
 
@@ -256,6 +366,10 @@ public final class ArchiveLedger
     public static void appendSnapshot(
         final Path memberDir, final long logPosition, final String key, final String contentSha256)
     {
+        if (logPosition < 0)
+        {
+            throw new IllegalArgumentException("bad snapshot position " + logPosition);
+        }
         append(memberDir, "snapshot " + logPosition, key, contentSha256);
     }
 
@@ -265,13 +379,17 @@ public final class ArchiveLedger
      */
     private static void append(final Path memberDir, final String head, final String key, final String sha)
     {
-        if (key.isEmpty() || key.chars().anyMatch(Character::isWhitespace) || !SHA256.matcher(sha).matches())
+        if (key == null || sha == null || key.isEmpty() || key.chars().anyMatch(Character::isWhitespace) ||
+            !SHA256.matcher(sha).matches())
         {
             throw new IllegalArgumentException("bad ledger key or sha256: '" + key + "' '" + sha + "'");
         }
-        final Path file = memberDir.resolve(FILE_NAME);
+        final Path file = memberDir.resolve(FILE_NAME).toAbsolutePath().normalize();
+        final ReentrantLock lock = APPEND_LOCKS.computeIfAbsent(file, k -> new ReentrantLock());
+        lock.lock();
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-            StandardOpenOption.READ))
+            StandardOpenOption.READ);
+            FileLock ignored = ch.lock())
         {
             final long size = ch.size();
             String line = head + " " + key + " " + sha + "\n";
@@ -291,10 +409,30 @@ public final class ArchiveLedger
                 at += ch.write(b, at);
             }
             ch.force(true);
+            if (size == 0)
+            {
+                fsyncDir(memberDir);
+            }
         }
         catch (final IOException e)
         {
             throw new UncheckedIOException("cannot append to " + file, e);
+        }
+        finally
+        {
+            lock.unlock();
+        }
+    }
+
+    private static void fsyncDir(final Path dir)
+    {
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ))
+        {
+            ch.force(true);
+        }
+        catch (final IOException ignored)
+        {
+            // directory fsync is not supported everywhere
         }
     }
 }

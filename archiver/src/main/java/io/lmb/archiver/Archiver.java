@@ -12,6 +12,7 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.DigestOutputStream;
@@ -20,9 +21,10 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -53,6 +55,7 @@ public final class Archiver implements Runnable
     private final Clock clock;
     private final CountDownLatch stopped = new CountDownLatch(1);
     private final Object sleep = new Object();
+    private final Set<Path> seededMembers = new HashSet<>();
     private volatile boolean stopping;
     private int consecutiveFailures;
 
@@ -77,7 +80,21 @@ public final class Archiver implements Runnable
         }
         for (final MemberDir m : config.memberDirs)
         {
-            metrics.member(m);
+            seedMember(m);
+        }
+    }
+
+    private void seedMember(final MemberDir m)
+    {
+        final ArchiverMetrics.Member mm = metrics.member(m);
+        if (seededMembers.add(m.path()))
+        {
+            final ArchiveLedger ledger = ArchiveLedger.read(m.path());
+            if (ledger.lines() > 0)
+            {
+                mm.lastArchivedDate.accumulateAndGet(ledger.lastArchivedDate(), Math::max);
+                mm.lastSuccessMs.accumulateAndGet(ledger.lastModifiedMs(), Math::max);
+            }
         }
     }
 
@@ -164,19 +181,19 @@ public final class Archiver implements Runnable
         {
             return new Round(0, 0, 0, 0, false, true);
         }
-        for (final MemberDir member : config.memberDirs)
+        final List<MemberDir> members = config.scanDir != null ? ArchiverConfig.scan(config.scanDir) : config.memberDirs;
+        for (final MemberDir member : members)
         {
+            if (stopping)
+            {
+                return new Round(uploaded, present, conflicts, skipped, false, false);
+            }
+            seedMember(member);
             final ArchiverMetrics.Member mm = metrics.member(member);
             final List<ArchiveUnit> units;
             try
             {
                 units = pending(member);
-            }
-            catch (final SourceChangedException e)
-            {
-                mm.sourceChanged.incrementAndGet();
-                LOG.warn("{}: skipped this round: {}", member, e.getMessage());
-                continue;
             }
             catch (final IOException e)
             {
@@ -184,7 +201,7 @@ public final class Archiver implements Runnable
                 LOG.warn("{}: archive store listing failed: {}", member, e.toString());
                 return new Round(uploaded, present, conflicts, skipped, true, false);
             }
-            mm.pendingUnits.set(units.size());
+            mm.pendingUnits.set(units.size() + waitingUnits(member));
             for (final ArchiveUnit unit : units)
             {
                 if (stopping)
@@ -208,7 +225,7 @@ public final class Archiver implements Runnable
                     LOG.warn("{} skipped this round: {}", unit, e.getMessage());
                     continue;
                 }
-                catch (final IOException e)
+                catch (final IOException | UncheckedIOException e)
                 {
                     if (stopping)
                     {
@@ -240,7 +257,7 @@ public final class Archiver implements Runnable
         return new Round(uploaded, present, conflicts, skipped, false, false);
     }
 
-    private List<ArchiveUnit> pending(final MemberDir member) throws IOException, SourceChangedException
+    private List<ArchiveUnit> pending(final MemberDir member) throws IOException
     {
         final ArchiveLedger ledger = ArchiveLedger.read(member.path());
         final List<ArchiveUnit> units = new ArrayList<>();
@@ -259,6 +276,16 @@ public final class Archiver implements Runnable
         }
         units.sort(Comparator.comparingInt(ArchiveUnit::tradingDate)); // stable: each source is oldest first
         return units;
+    }
+
+    private int waitingUnits(final MemberDir member)
+    {
+        int n = 0;
+        for (final UnitSource s : sources)
+        {
+            n += s.waitingCount(member);
+        }
+        return n;
     }
 
     /** Builds, uploads and confirms one unit; returns the store's answer. */
@@ -294,10 +321,18 @@ public final class Archiver implements Runnable
                 case CONFLICT ->
                 {
                     mm.conflicts.incrementAndGet();
-                    final Optional<ObjectInfo> other = store.head(unit.key());
+                    String storedSha = "?";
+                    try
+                    {
+                        storedSha = store.head(unit.key()).map(ObjectInfo::contentSha256).orElse("?");
+                    }
+                    catch (final IOException ignored)
+                    {
+                        // best-effort for the log message
+                    }
                     LOG.error("{}: {}/{} already holds different content (stored sha256 {}, ours {}); not confirmed, " +
-                        "the member keeps these events until this is resolved", unit, store.bucket(), unit.key(),
-                        other.map(ObjectInfo::contentSha256).orElse("?"), contentSha);
+                        "the member keeps this data until this is resolved", unit, store.bucket(), unit.key(),
+                        storedSha, contentSha);
                     return outcome;
                 }
                 default -> throw new IllegalStateException(outcome.toString());
@@ -309,7 +344,14 @@ public final class Archiver implements Runnable
         }
         finally
         {
-            Files.deleteIfExists(tmp);
+            try
+            {
+                Files.deleteIfExists(tmp);
+            }
+            catch (final IOException ignored)
+            {
+                // never mask an in-flight exception
+            }
         }
     }
 

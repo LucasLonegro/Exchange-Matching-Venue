@@ -7,11 +7,14 @@ import java.io.StringReader;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -21,8 +24,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Stream;
 
 /**
  * {@link ObjectStore} on a directory: object {@code <localDir>/<bucket>/<key>} plus a {@code <key>.meta} sidecar
@@ -36,17 +39,21 @@ public final class FileObjectStore implements ObjectStore
     static final String META_SUFFIX = ".meta";
     static final String TMP_MARK = ".tmp-";
     private static final String META_PREFIX = "meta.";
+    /** JVM-wide locks per canonical lockFile so two instances in one JVM never trigger OverlappingFileLockException. */
+    private static final ConcurrentHashMap<Path, ReentrantLock> LOCKS = new ConcurrentHashMap<>();
 
     private final Path root;
     private final Path lockFile;
     private final String bucket;
-    private final ReentrantLock lock = new ReentrantLock();
+    private final ReentrantLock lock;
 
     public FileObjectStore(final Path localDir, final String bucket) throws IOException
     {
+        ObjectStores.checkBucket(bucket);
         this.bucket = bucket;
         this.root = localDir.resolve(bucket);
-        this.lockFile = localDir.resolve("." + bucket + ".lock");
+        this.lockFile = localDir.resolve("." + bucket + ".lock").toAbsolutePath().normalize();
+        this.lock = LOCKS.computeIfAbsent(this.lockFile, k -> new ReentrantLock());
         Files.createDirectories(root);
     }
 
@@ -133,6 +140,15 @@ public final class FileObjectStore implements ObjectStore
             return Optional.of(new ObjectInfo(key, Long.parseLong(p.getProperty("size")), p.getProperty(CONTENT_SHA256),
                 Instant.parse(p.getProperty("lastModified")), userMeta));
         }
+        catch (final NoSuchFileException ex)
+        {
+            return Optional.empty();
+        }
+        catch (final IOException ex)
+        {
+            throw ex.getMessage() != null && ex.getMessage().contains(bucket + "/" + key) ? ex :
+                error("head", key, ex.toString(), ex);
+        }
         catch (final RuntimeException ex)
         {
             throw error("head", key, "bad sidecar: " + ex, ex);
@@ -143,20 +159,39 @@ public final class FileObjectStore implements ObjectStore
     public List<ObjectInfo> list(final String prefix) throws IOException
     {
         final List<ObjectInfo> out = new ArrayList<>();
-        try (Stream<Path> files = Files.walk(root))
+        try
         {
-            for (final Path f : (Iterable<Path>)files::iterator)
+            Files.walkFileTree(root, new SimpleFileVisitor<>()
             {
-                final String rel = root.relativize(f).toString().replace(f.getFileSystem().getSeparator(), "/");
-                if (rel.endsWith(META_SUFFIX) && !rel.contains(TMP_MARK) && Files.isRegularFile(f))
+                @Override
+                public FileVisitResult visitFile(final Path f, final BasicFileAttributes attrs) throws IOException
                 {
-                    final String key = rel.substring(0, rel.length() - META_SUFFIX.length());
-                    if (key.startsWith(prefix))
+                    if (attrs.isRegularFile())
                     {
-                        head(key).ifPresent(i -> out.add(new ObjectInfo(i.key(), i.size(), null, i.lastModified(), Map.of())));
+                        final String rel = root.relativize(f).toString().replace(f.getFileSystem().getSeparator(), "/");
+                        if (rel.endsWith(META_SUFFIX) && !rel.contains(TMP_MARK))
+                        {
+                            final String key = rel.substring(0, rel.length() - META_SUFFIX.length());
+                            if (key.startsWith(prefix))
+                            {
+                                head(key).ifPresent(
+                                    i -> out.add(new ObjectInfo(i.key(), i.size(), null, i.lastModified(), Map.of())));
+                            }
+                        }
                     }
+                    return FileVisitResult.CONTINUE;
                 }
-            }
+
+                @Override
+                public FileVisitResult visitFileFailed(final Path f, final IOException exc) throws IOException
+                {
+                    if (exc instanceof NoSuchFileException)
+                    {
+                        return FileVisitResult.CONTINUE; // concurrent tmp rename/delete
+                    }
+                    throw exc;
+                }
+            });
         }
         catch (final IOException ex)
         {
@@ -170,14 +205,33 @@ public final class FileObjectStore implements ObjectStore
     public void get(final String key, final Path target) throws IOException
     {
         final ObjectInfo info = head(key).orElseThrow(() -> new NoSuchFileException(bucket + "/" + key));
-        try (InputStream in = Files.newInputStream(path(key)))
+        final Path abs = target.toAbsolutePath();
+        final Path tmp = abs.resolveSibling(abs.getFileName() + TMP_MARK + UUID.randomUUID());
+        try
         {
-            final long n = writeAtomically(target.toAbsolutePath(), out -> in.transferTo(out));
+            final long n;
+            try (InputStream in = Files.newInputStream(path(key));
+                FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                java.io.OutputStream out = java.nio.channels.Channels.newOutputStream(ch))
+            {
+                n = in.transferTo(out);
+                out.flush();
+                ch.force(true);
+            }
             if (n != info.size())
             {
-                Files.deleteIfExists(target);
                 throw error("get", key, "read " + n + " bytes, expected " + info.size(), null);
             }
+            Files.move(tmp, abs, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        }
+        catch (final IOException ex)
+        {
+            throw ex.getMessage() != null && ex.getMessage().contains(bucket + "/" + key) ? ex :
+                error("get", key, ex.toString(), ex);
+        }
+        finally
+        {
+            deleteQuietly(tmp);
         }
     }
 
@@ -236,7 +290,19 @@ public final class FileObjectStore implements ObjectStore
         }
         finally
         {
-            Files.deleteIfExists(tmp);
+            deleteQuietly(tmp);
+        }
+    }
+
+    private static void deleteQuietly(final Path p)
+    {
+        try
+        {
+            Files.deleteIfExists(p);
+        }
+        catch (final IOException ignored)
+        {
+            // never mask an in-flight exception
         }
     }
 

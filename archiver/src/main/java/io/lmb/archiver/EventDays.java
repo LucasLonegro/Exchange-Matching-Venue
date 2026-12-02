@@ -58,6 +58,13 @@ public final class EventDays implements UnitSource
 
     private final Set<String> warnedUnknownDate = new HashSet<>();
     private final Map<String, Long> lastSeqs = new HashMap<>();
+    private final Map<Path, Integer> waiting = new HashMap<>();
+
+    @Override
+    public int waitingCount(final MemberDir member)
+    {
+        return waiting.getOrDefault(member.path(), 0);
+    }
 
     public static String key(final int shardId, final int tradingDate, final long firstSeq, final long lastSeq)
     {
@@ -81,13 +88,16 @@ public final class EventDays implements UnitSource
             throw new SourceChangedException("cannot read the event index of " + member + ": " + e, e);
         }
         final List<ArchiveUnit> units = new ArrayList<>();
+        waiting.put(member.path(), 0);
         if (segments.isEmpty())
         {
             return units;
         }
+        pruneCache(member, segments);
         final long firstHeld = segments.get(0).firstSeq();
         final long lastSegmentStart = segments.get(segments.size() - 1).firstSeq();
         List<ObjectInfo> listing = null;
+        int waitingRuns = 0;
         for (int i = 0; i < days.size(); i++)
         {
             final Day day = days.get(i);
@@ -130,7 +140,8 @@ public final class EventDays implements UnitSource
                     date = dateOfObjectContaining(listing, a, b);
                     if (date < 0)
                     {
-                        if (warnedUnknownDate.add(member + "/" + a + "-" + b))
+                        waitingRuns++;
+                        if (warnedUnknownDate.size() < 10_000 && warnedUnknownDate.add(member + "/" + a + "-" + b))
                         {
                             LOG.warn("{}: events [{}..{}] wait: the trading date of that day is unknown here (its " +
                                 "day start is not in this member's index) and no peer has archived the day yet",
@@ -142,7 +153,19 @@ public final class EventDays implements UnitSource
                 units.add(new Unit(member, date, a, b, b == d ? day.tradingDate() : NO_ROLL, segments));
             }
         }
+        waiting.put(member.path(), waitingRuns);
         return units;
+    }
+
+    private void pruneCache(final MemberDir member, final List<EventFiles.Segment> segments)
+    {
+        final String prefix = member.path() + "#";
+        final Set<String> live = new HashSet<>(segments.size() * 2);
+        for (final EventFiles.Segment s : segments)
+        {
+            live.add(prefix + s.recordingId());
+        }
+        lastSeqs.keySet().removeIf(k -> k.startsWith(prefix) && !live.contains(k));
     }
 
     /**
@@ -200,10 +223,10 @@ public final class EventDays implements UnitSource
         }
         final ArchiveFiles archive = new ArchiveFiles(member.path().resolve("archive").toFile());
         final ArchiveFiles.Recording r = archive.recording(s.recordingId());
-        if (r == null)
+        if (r == null || r.stopPosition() == AeronArchive.NULL_POSITION)
         {
             throw new SourceChangedException(member + ": event recording " + s.recordingId() +
-                " is no longer in the Archive catalog");
+                (r == null ? " is no longer in the Archive catalog" : " is still active"));
         }
         long from = r.startPosition();
         final Path idx = member.path().resolve("events").resolve("seg-" + s.recordingId() + ".idx");
@@ -214,8 +237,7 @@ public final class EventDays implements UnitSource
             {
                 b.getLong();
                 final long pos = b.getLong();
-                if (pos > from && (pos & 31) == 0 &&
-                    (r.stopPosition() == AeronArchive.NULL_POSITION || pos < r.stopPosition()))
+                if (pos > from && (pos & 31) == 0 && pos < r.stopPosition())
                 {
                     from = pos;
                 }
@@ -241,6 +263,11 @@ public final class EventDays implements UnitSource
             }))
             {
                 // one message per call
+            }
+            if (c.position() != r.stopPosition())
+            {
+                throw new SourceChangedException(member + ": event recording " + s.recordingId() +
+                    " reads to " + c.position() + ", not to " + r.stopPosition());
             }
         }
         catch (final RuntimeException e)

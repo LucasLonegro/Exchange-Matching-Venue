@@ -15,7 +15,9 @@ import java.io.UncheckedIOException;
  * lmb_cluster_last_event_seq, lmb_cluster_first_event_seq, lmb_cluster_election_count,
  * lmb_cluster_snapshot_count, lmb_cluster_commands_applied, lmb_cluster_event_consumers,
  * lmb_cluster_day_start_seq, lmb_cluster_trading_date, lmb_cluster_retained_days,
- * lmb_cluster_event_segments, lmb_cluster_segment_rolls, lmb_cluster_segment_roll_ns and
+ * lmb_cluster_event_segments, lmb_cluster_segment_rolls, lmb_cluster_segment_roll_ns,
+ * lmb_cluster_log_start_position, lmb_cluster_log_purged_bytes, lmb_cluster_log_purge_failures,
+ * lmb_cluster_log_purge_held_bytes, lmb_cluster_purge_held_segments and
  * lmb_cluster_service_time_ns{quantile=p50|p99|p999|max} (per scrape interval).
  */
 public final class NodeMetrics implements AutoCloseable

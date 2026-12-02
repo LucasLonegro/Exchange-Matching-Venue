@@ -13,12 +13,16 @@ import io.lmb.replayer.ReplayVerifier;
 import io.lmb.replayer.SnapshotLoader;
 import org.agrona.concurrent.UnsafeBuffer;
 
-import java.io.ByteArrayInputStream;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -100,7 +104,11 @@ public final class ArchiveReplay
         {
             final ReplayVerifier verifier = new ReplayVerifier(machine, events);
             final List<RaftLogFormat.Section> sections = new ArrayList<>();
-            RaftLogFormat.readSnapshot(open(store, snapshots.get(start), tmpDir), sections);
+            try (InputStream in = open(store, snapshots.get(start), tmpDir))
+            {
+                RaftLogFormat.readSnapshot(in, sections);
+                drain(in);
+            }
             final SnapshotLoader.Loaded loaded = SnapshotLoader.load(service(sections, snapshots.get(start)), start, machine);
             verifier.startAt(start);
             events.skipThrough(loaded.lastEventSeq());
@@ -126,34 +134,45 @@ public final class ArchiveReplay
                 {
                     break;
                 }
-                final List<RaftLogFormat.Entry> entries = new ArrayList<>();
-                RaftLogFormat.readRange(open(store, next.key(), tmpDir), entries);
-                for (final RaftLogFormat.Entry e : entries)
+                final long currentPos = position;
+                final long[] last = { next.start() };
+                final RaftLogFormat.RangeHeader header;
+                try (InputStream in = open(store, next.key(), tmpDir))
                 {
-                    if (e.endPosition() > position && verifier.divergence() == null)
+                    header = RaftLogFormat.readRange(in, (endPos, message) ->
                     {
-                        buffer.wrap(e.message());
-                        decoder.decode(buffer, 0, e.message().length, e.endPosition());
-                    }
+                        last[0] = endPos;
+                        if (endPos > currentPos && verifier.divergence() == null)
+                        {
+                            buffer.wrap(message);
+                            decoder.decode(buffer, 0, message.length, endPos);
+                        }
+                    });
                 }
-                final long last = entries.isEmpty() ? next.start() : entries.get(entries.size() - 1).endPosition();
-                if (last != next.end())
+                if (header.startPosition() != next.start() || header.endPosition() != next.end() || last[0] > next.end())
                 {
-                    throw new IOException(next.key() + " ends at " + last + ", not at " + next.end());
+                    throw new IOException(next.key() + " header/entries [" + header.startPosition() + ", " +
+                        header.endPosition() + ") last " + last[0] + " do not match key [" + next.start() + ", " +
+                        next.end() + ")");
                 }
                 position = next.end();
                 used++;
                 if (verifier.divergence() == null && snapshots.containsKey(position))
                 {
+                    final String snapKey = snapshots.get(position);
                     final List<RaftLogFormat.Section> s = new ArrayList<>();
-                    RaftLogFormat.readSnapshot(open(store, snapshots.get(position), tmpDir), s);
-                    if (Arrays.equals(chunks(service(s, snapshots.get(position))), state(machine)))
+                    try (InputStream in = open(store, snapKey, tmpDir))
+                    {
+                        RaftLogFormat.readSnapshot(in, s);
+                        drain(in);
+                    }
+                    if (Arrays.equals(chunks(service(s, snapKey), snapKey), state(machine)))
                     {
                         matched++;
                     }
                     else
                     {
-                        mismatch = "machine state at " + position + " differs from " + snapshots.get(position);
+                        mismatch = "machine state at " + position + " differs from " + snapKey;
                     }
                 }
             }
@@ -175,22 +194,55 @@ public final class ArchiveReplay
         throw new IOException(key + " has no service section");
     }
 
-    /** The CHUNK payloads of a service snapshot section, concatenated. */
-    private static byte[] chunks(final List<byte[]> messages)
+    /** The CHUNK payloads of a service snapshot section, concatenated; verifies HEADER and END. */
+    private static byte[] chunks(final List<byte[]> messages, final String key) throws IOException
     {
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         boolean header = false;
+        boolean ended = false;
+        int chunkCount = 0;
         for (final byte[] m : messages)
         {
-            final int type = m.length >= 4 ? (m[0] & 0xFF) | (m[1] & 0xFF) << 8 | (m[2] & 0xFF) << 16 | (m[3] & 0xFF) << 24 : 0;
+            if (m.length < 4)
+            {
+                continue;
+            }
+            final int type = (m[0] & 0xFF) | (m[1] & 0xFF) << 8 | (m[2] & 0xFF) << 16 | (m[3] & 0xFF) << 24;
             if (!header)
             {
-                header = type == 1;
+                if (type == 1 && m.length >= 28)
+                {
+                    header = true;
+                }
+                continue;
             }
-            else if (type == 2)
+            if (type == 2)
             {
                 out.write(m, 4, m.length - 4);
+                chunkCount++;
             }
+            else if (type == 3)
+            {
+                if (m.length < 8)
+                {
+                    throw new IOException(key + " snapshot END message truncated");
+                }
+                final int expected = (m[4] & 0xFF) | (m[5] & 0xFF) << 8 | (m[6] & 0xFF) << 16 | (m[7] & 0xFF) << 24;
+                if (expected != chunkCount)
+                {
+                    throw new IOException(key + " snapshot has " + chunkCount + " chunks, END says " + expected);
+                }
+                ended = true;
+                break;
+            }
+            else
+            {
+                throw new IOException(key + " unexpected snapshot message type " + type);
+            }
+        }
+        if (!header || !ended)
+        {
+            throw new IOException(key + (header ? " snapshot missing END message" : " snapshot missing HEADER message"));
         }
         return out.toByteArray();
     }
@@ -208,33 +260,154 @@ public final class ArchiveReplay
         return out.toByteArray();
     }
 
-    /** Downloads, un-gzips and deletes an object; returns its content. */
+    private static void drain(final InputStream in) throws IOException
+    {
+        if (in.read() >= 0)
+        {
+            throw new IOException("unexpected trailing bytes in archived object");
+        }
+    }
+
+    /**
+     * Downloads an object to a temp file and returns a streaming gunzipped {@link InputStream} that verifies
+     * {@code content-sha256} at EOF and removes the temp file on {@link InputStream#close()}.
+     */
     static InputStream open(final ObjectStore store, final String key, final Path tmpDir) throws IOException
     {
+        final String expectedSha = store.head(key).map(ObjectInfo::contentSha256).orElse(null);
         Files.createDirectories(tmpDir);
         final Path target = Files.createTempFile(tmpDir, "replay-", ".tmp");
         try
         {
             store.get(key, target);
-            try (InputStream in = new GZIPInputStream(Files.newInputStream(target)))
-            {
-                return new ByteArrayInputStream(in.readAllBytes());
-            }
+            final MessageDigest sha = sha256();
+            final InputStream raw = new DigestInputStream(
+                new GZIPInputStream(new BufferedInputStream(Files.newInputStream(target), 1 << 16), 1 << 16), sha);
+            return new VerifiedStream(raw, sha, expectedSha, key, target);
         }
-        finally
+        catch (final IOException | RuntimeException e)
         {
-            Files.deleteIfExists(target);
+            try
+            {
+                Files.deleteIfExists(target);
+            }
+            catch (final IOException ignored)
+            {
+                // never mask the opening failure
+            }
+            throw e;
         }
     }
 
-    /** The archived event days of a shard in eventSeq order, one object in memory at a time; stops at a gap. */
+    private static MessageDigest sha256()
+    {
+        try
+        {
+            return MessageDigest.getInstance("SHA-256");
+        }
+        catch (final NoSuchAlgorithmException e)
+        {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static final class VerifiedStream extends FilterInputStream
+    {
+        private final MessageDigest sha;
+        private final String expectedSha;
+        private final String key;
+        private final Path tmpFile;
+        private boolean verified;
+
+        VerifiedStream(
+            final InputStream in, final MessageDigest sha, final String expectedSha, final String key, final Path tmpFile)
+        {
+            super(in);
+            this.sha = sha;
+            this.expectedSha = expectedSha;
+            this.key = key;
+            this.tmpFile = tmpFile;
+        }
+
+        @Override
+        public int read() throws IOException
+        {
+            final int b = super.read();
+            if (b < 0)
+            {
+                verifyAtEof();
+            }
+            return b;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException
+        {
+            final int n = super.read(b, off, len);
+            if (n < 0)
+            {
+                verifyAtEof();
+            }
+            return n;
+        }
+
+        private void verifyAtEof() throws IOException
+        {
+            if (verified)
+            {
+                return;
+            }
+            verified = true;
+            if (expectedSha != null)
+            {
+                final String actual = HexFormat.of().formatHex(sha.digest());
+                if (!expectedSha.equals(actual))
+                {
+                    throw new IOException(key + " content-sha256 mismatch: expected " + expectedSha + ", got " + actual);
+                }
+            }
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            IOException err = null;
+            try
+            {
+                super.close();
+            }
+            catch (final IOException e)
+            {
+                err = e;
+            }
+            try
+            {
+                Files.deleteIfExists(tmpFile);
+            }
+            catch (final IOException e)
+            {
+                if (err == null)
+                {
+                    err = e;
+                }
+            }
+            if (err != null)
+            {
+                throw err;
+            }
+        }
+    }
+
+    /** The archived event days of a shard in eventSeq order, streamed one event at a time; stops at a gap. */
     static final class ArchivedEvents implements EventSource
     {
         private final ObjectStore store;
         private final Path tmpDir;
         private final ArrayDeque<String> keys = new ArrayDeque<>();
-        private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
         private final UnsafeBuffer buffer = new UnsafeBuffer(new byte[0]);
+        private InputStream currentStream;
+        private EventDayFormat.Reader currentReader;
+        private String currentKey;
         private long lastSeq;
         private long skipThrough;
 
@@ -275,11 +448,11 @@ public final class ArchiveReplay
             int n = 0;
             while (n < limit)
             {
-                if (pending.isEmpty() && !load())
+                final byte[] e = nextEvent();
+                if (e == null)
                 {
                     break;
                 }
-                final byte[] e = pending.poll();
                 buffer.wrap(e);
                 final long seq = Events.eventSeq(buffer, 0);
                 if (seq <= Math.max(skipThrough, lastSeq))
@@ -288,7 +461,7 @@ public final class ArchiveReplay
                 }
                 if (seq != lastSeq + 1)
                 {
-                    pending.clear();
+                    closeCurrent();
                     keys.clear(); // a gap in the archive: nothing after it is comparable
                     break;
                 }
@@ -299,10 +472,32 @@ public final class ArchiveReplay
             return n;
         }
 
-        private boolean load()
+        private byte[] nextEvent()
         {
-            while (pending.isEmpty() && !keys.isEmpty())
+            while (true)
             {
+                if (currentReader != null)
+                {
+                    try
+                    {
+                        final byte[] e = currentReader.next();
+                        if (e != null)
+                        {
+                            return e;
+                        }
+                        closeCurrent();
+                    }
+                    catch (final IOException ex)
+                    {
+                        final String k = currentKey;
+                        closeCurrent();
+                        throw new IllegalStateException("cannot read " + k, ex);
+                    }
+                }
+                if (keys.isEmpty())
+                {
+                    return null;
+                }
                 final String key = keys.poll();
                 final Matcher m = EVENTS.matcher(key);
                 if (m.matches() && Long.parseLong(m.group(2)) <= Math.max(skipThrough, lastSeq))
@@ -311,18 +506,35 @@ public final class ArchiveReplay
                 }
                 try
                 {
-                    final EventDayFormat.Reader r = new EventDayFormat.Reader(open(store, key, tmpDir));
-                    for (byte[] e = r.next(); e != null; e = r.next())
-                    {
-                        pending.add(e);
-                    }
+                    currentKey = key;
+                    currentStream = open(store, key, tmpDir);
+                    currentReader = new EventDayFormat.Reader(currentStream);
                 }
                 catch (final IOException ex)
                 {
+                    closeCurrent();
                     throw new IllegalStateException("cannot read " + key, ex);
                 }
             }
-            return !pending.isEmpty();
+        }
+
+        private void closeCurrent()
+        {
+            final InputStream s = currentStream;
+            currentStream = null;
+            currentReader = null;
+            currentKey = null;
+            if (s != null)
+            {
+                try
+                {
+                    s.close();
+                }
+                catch (final IOException ignored)
+                {
+                    // already closed or failing
+                }
+            }
         }
 
         @Override
@@ -334,7 +546,7 @@ public final class ArchiveReplay
         @Override
         public void close()
         {
-            pending.clear();
+            closeCurrent();
             keys.clear();
         }
     }

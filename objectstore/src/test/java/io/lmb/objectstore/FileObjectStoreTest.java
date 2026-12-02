@@ -178,4 +178,54 @@ class FileObjectStoreTest
             assertTrue(store.head("k/1").isEmpty());
         }
     }
+
+    @Test
+    void rejectsBadBucketNames()
+    {
+        for (final String b : List.of("", ".", "..", "a/b", ".hidden"))
+        {
+            assertThrows(IllegalArgumentException.class, () -> new FileObjectStore(dir.resolve("store"), b), b);
+        }
+    }
+
+    @Test
+    void getSizeMismatchPreservesExistingTarget() throws IOException
+    {
+        final Path src = file("a.bin", "hello");
+        final String sha = ObjectStores.sha256(src);
+        try (ObjectStore store = store())
+        {
+            store.putIfAbsent("k", src, sha, Map.of());
+            // corrupt the stored file size on disk without changing the sidecar
+            Files.writeString(dir.resolve("store/lmb-worm/k"), "hi");
+            final Path target = dir.resolve("existing.bin");
+            Files.writeString(target, "keep me");
+            assertThrows(IOException.class, () -> store.get("k", target));
+            assertEquals("keep me", Files.readString(target), "target must stay intact on size mismatch");
+        }
+    }
+
+    @Test
+    void twoInstancesInSameJvmSerializePutsCleanly() throws Exception
+    {
+        final Path src = file("a.bin", "same");
+        final String sha = ObjectStores.sha256(src);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try (ObjectStore s1 = store(); ObjectStore s2 = store())
+        {
+            final List<Future<PutOutcome>> results = pool.invokeAll(List.of(
+                () -> s1.putIfAbsent("k", src, sha, Map.of()),
+                () -> s2.putIfAbsent("k", src, sha, Map.of())));
+            int uploaded = 0;
+            for (final Future<PutOutcome> r : results)
+            {
+                uploaded += r.get() == PutOutcome.UPLOADED ? 1 : 0;
+            }
+            assertEquals(1, uploaded);
+        }
+        finally
+        {
+            pool.shutdownNow();
+        }
+    }
 }
