@@ -1,0 +1,12 @@
+{
+  "_comment": "Site description for deploy/k8s/render.py (society profile: 3 x PRO2-XS on Scaleway Kapsule, single AZ).",
+  "shards": 2,
+  "membersPerShard": 3,
+  "membersPerHost": 2,
+  "gateways": 1,
+  "primary": {
+    "name": "Scaleway Paris",
+    "domain": "lmb.society.internal",
+    "zones": ["fr-par-1"]
+  }
+}

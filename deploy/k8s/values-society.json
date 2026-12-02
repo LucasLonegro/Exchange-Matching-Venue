@@ -1,0 +1,110 @@
+{
+  "_comment": "Input of deploy/k8s/render.py for the society profile (3 x PRO2-XS 4 vCPU / 16 GiB, single AZ on Scaleway Kapsule, Burstable QoS, relaxed SHARED Aeron drivers).",
+  "namespace": "lmb",
+  "clusterDomain": "cluster.local",
+  "image": "registry.lmb.internal/lmb:0.1.0",
+  "aeronmdImage": "registry.lmb.internal/lmb-aeronmd:1.54.2",
+  "envoyImage": "registry.lmb.internal/envoy:v1.32.3",
+  "nodeCidrs": ["10.20.0.0/16"],
+  "operatorNamespaces": ["lmb-ops"],
+  "monitoringNamespace": "monitoring",
+  "statefulSetPerMember": false,
+  "storageClass": "sbs-default",
+  "createStorageClass": false,
+  "secretName": "lmb-secrets",
+  "rtCaps": false,
+  "relaxed": true,
+  "javaOpts": "-XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -XX:MaxDirectMemorySize=128m -XX:CICompilerCount=2",
+  "gcLogFiles": 3,
+  "gcLogSize": "10m",
+  "logSizeLimit": "2Gi",
+  "aeronmd": {
+    "memory": "384Mi",
+    "env": {
+      "AERON_THREADING_MODE": "SHARED",
+      "AERON_SHARED_IDLE_STRATEGY": "backoff",
+      "AERON_TERM_BUFFER_LENGTH": "1048576",
+      "AERON_IPC_TERM_BUFFER_LENGTH": "1048576",
+      "AERON_TERM_BUFFER_SPARSE_FILE": "1",
+      "AERON_MTU_LENGTH": "1408",
+      "AERON_IPC_MTU_LENGTH": "1408",
+      "AERON_SOCKET_SO_RCVBUF": "262144",
+      "AERON_SOCKET_SO_SNDBUF": "262144",
+      "AERON_RCV_INITIAL_WINDOW_LENGTH": "262144"
+    }
+  },
+  "node": {
+    "hostNetwork": true,
+    "cpu": "500m", "cpuLimit": "2", "memory": "1792Mi", "heap": "1g", "gc": "zgc",
+    "driverCpu": "100m", "driverCpuLimit": "1", "driverMemory": "384Mi", "shmSize": "512Mi",
+    "storage": "25Gi"
+  },
+  "archiver": {
+    "cpu": "100m", "cpuLimit": "1", "memory": "640Mi", "heap": "256m",
+    "window": "19:30-06:30", "s3Region": "fr-par", "s3Endpoint": "https://s3.fr-par.scw.cloud",
+    "s3PathStyle": true, "wormBucket": "lmb-society-worm", "exportBucket": "lmb-society-exports"
+  },
+  "gateway": {
+    "replicas": 1, "hostNetwork": false,
+    "cpu": "250m", "cpuLimit": "2", "memory": "1792Mi", "heap": "1g", "gc": "zgc",
+    "driverCpu": "100m", "driverCpuLimit": "1", "driverMemory": "384Mi",
+    "storage": "10Gi",
+    "fixTls": {"cpu": "100m", "cpuLimit": "500m", "memory": "128Mi"}
+  },
+  "marketdata": {
+    "replicas": 2, "hostNetwork": false,
+    "cpu": "200m", "cpuLimit": "1", "memory": "1Gi", "heap": "512m", "gc": "zgc",
+    "driverCpu": "100m", "driverCpuLimit": "1", "driverMemory": "384Mi"
+  },
+  "consolidator": {"replicas": 0},
+  "controlplane": {
+    "replicas": 1, "hostNetwork": false,
+    "cpu": "150m", "cpuLimit": "1", "memory": "1Gi", "heap": "512m", "gc": "g1"
+  },
+  "access": {
+    "replicas": 1, "hostNetwork": false,
+    "cpu": "100m", "cpuLimit": "500m", "memory": "640Mi", "heap": "256m", "gc": "g1"
+  },
+  "posttrade": {
+    "replicas": 1, "hostNetwork": false,
+    "cpu": "200m", "cpuLimit": "1", "memory": "1280Mi", "heap": "768m", "gc": "g1",
+    "storage": "20Gi"
+  },
+  "ledger": {
+    "hostNetwork": false,
+    "cpu": "150m", "cpuLimit": "1", "memory": "1Gi", "heap": "512m", "gc": "g1",
+    "storage": "10Gi"
+  },
+  "replayer": {"replicas": 0},
+  "nodeBudget": {
+    "nodes": 3,
+    "allocatableGiBPerNode": 13.5,
+    "failoverNodes": 2,
+    "reservedGiB": 6.0
+  },
+  "topology": {
+    "lmb.driver.threading": "SHARED",
+    "lmb.archive.threading": "SHARED",
+    "lmb.cluster.idle": "backoff",
+    "lmb.driver.termLength": "256k",
+    "lmb.cluster.logTermLength": "1m",
+    "lmb.events.termLength": "1m",
+    "lmb.cluster.snapshotTermLength": "1m",
+    "lmb.archive.segmentLength": "16m",
+    "lmb.archive.fileSyncLevel": "1",
+    "lmb.cluster.fileSyncLevel": "1",
+    "lmb.cluster.snapshotOnDayRoll": "true",
+    "lmb.cluster.log.retainDays": "3",
+    "lmb.cluster.log.seedFromPeers": "true",
+    "lmb.cluster.log.behindCheckSec": "30",
+    "lmb.events.retention.days": "10",
+    "lmb.events.retention.maxSegments": "0",
+    "lmb.events.retention.maxAgeSec": "0",
+    "lmb.events.retention.intervalSec": "300",
+    "lmb.controlplane.calendar.zone": "Europe/Paris",
+    "lmb.controlplane.calendar.weekdays": "MON,TUE,WED,THU,FRI",
+    "lmb.posttrade.tradestore.enabled": "true",
+    "lmb.posttrade.surveillance.enabled": "true",
+    "lmb.posttrade.surveillance.file": "/var/lib/lmb/posttrade/0/surveillance.jsonl"
+  }
+}

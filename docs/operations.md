@@ -231,26 +231,30 @@ Summary of what it encodes:
 
 ### 2.3 Kubernetes: `deploy/k8s/`
 
-`deploy/k8s/render.py` renders plain manifests from `deploy/k8s/values-prod.json` (no Helm or kustomize
-needed; output in `deploy/k8s/rendered/`). Per shard: a headless Service (`publishNotReadyAddresses`,
+`deploy/k8s/render.py` renders plain manifests for two profiles (no Helm or kustomize needed;
+`python3 deploy/k8s/render.py`, checked with `check`, optional `--profile <name>`):
+- `prod`: `deploy/prod/site.json` + `deploy/k8s/values-prod.json` -> `deploy/k8s/rendered/prod/`
+- `society`: `deploy/k8s/site-society.json` + `deploy/k8s/values-society.json` -> `deploy/k8s/rendered/society/` (3-node single-AZ cluster, `2 shards x 3 members`, Burstable QoS without hugepages/pinning/RT caps, relaxed `SHARED` Aeron drivers, `consolidator`/`replayer` disabled, no DR backup)
+
+Per shard: a headless Service (`publishNotReadyAddresses`,
 Raft peers must resolve each other before they are "ready") and a StatefulSet with 3 replicas,
 `podManagementPolicy: Parallel`, `updateStrategy: OnDelete` (never let Kubernetes roll a shard; runbook
-4.3), topology spread over `topology.kubernetes.io/zone` (maxSkew 1, DoNotSchedule) plus hostname
-anti-affinity, local NVMe PersistentVolumes (`local-nvme` StorageClass, `WaitForFirstConsumer`,
+4.3), hostname anti-affinity, and in `prod` topology spread over `topology.kubernetes.io/zone` (maxSkew 1,
+DoNotSchedule), local NVMe PersistentVolumes (`local-nvme` StorageClass, `WaitForFirstConsumer`,
 `Retain`), Guaranteed QoS (requests = limits, integer CPUs, hugepages) for exclusive cores with the
 kubelet's static CPU manager and single-NUMA-node topology manager (`kubelet-config-matcher.yaml`), and
 the C media driver as a native sidecar sharing a memory-backed `/dev/shm`. No liveness probe on matcher
 pods: killing a busy leader for a slow probe causes the failover it was meant to prevent.
 
-**Access, TLS and policies.** The access service is a 2-replica StatefulSet (`lmb-access`, pool general,
-pod network) behind the ClusterIP Service `lmb-access-directory:9760` that gateways and post-trade poll;
+**Access, TLS and policies.** The access service (`lmb-access`) sits behind the ClusterIP Service
+`lmb-access-directory:9760` that gateways and post-trade poll;
 its operators' API (9750) listens on loopback, so operators use `kubectl -n lmb port-forward
 pod/lmb-access-0 9750`. Gateways mount `lmb-gateway-tls` for gRPC TLS and run a `fix-tls` Envoy sidecar
 (ConfigMap `lmb-fix-tls`) that owns the FIX port 9200 and forwards to Artio on 127.0.0.1:9201. Secrets
 (`lmb-secrets`, `lmb-operators`, `lmb-gateway-tls`) are listed in the docstring of `render.py`.
 NetworkPolicies: the control plane's REST only from `operatorNamespaces` (and the other control plane
-pod), the access directory only from post-trade pods and `nodeCidrs` (the host-network gateways), metrics
-only from `monitoringNamespace`.
+pod), the access directory and control plane's symbol directory from post-trade/consolidator/gateway pods
+and `nodeCidrs` (when gateways run on `hostNetwork`), metrics only from `monitoringNamespace`.
 
 **Networking trade-off.** The manifests use `hostNetwork: true` for nodes, gateways, market data and
 consolidators: no overlay, veth or conntrack in the path (the CNI typically adds 10-30 us and jitter), and
