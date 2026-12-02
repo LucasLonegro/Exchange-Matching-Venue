@@ -1,0 +1,28 @@
+# TLS certificate shared by gateway gRPC (9100), gateway Envoy FIX-TLS sidecar (9200),
+# and marketdata gRPC (9510). Netty TlsServerCredentials requires PKCS#8 private key encoding.
+#
+# Ensure a matching ClusterIssuer (e.g. letsencrypt-prod or an internal CA issuer) exists
+# before applying this overlay.
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: lmb-gateway-tls
+  namespace: lmb
+spec:
+  secretName: lmb-gateway-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - gw.lmb.society.internal
+    - md.lmb.society.internal
+    - lmb-gateway-0.lmb-gateway.lmb.svc.cluster.local
+    - lmb-marketdata-0.lmb-marketdata.lmb.svc.cluster.local
+    - lmb-marketdata-1.lmb-marketdata.lmb.svc.cluster.local
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer

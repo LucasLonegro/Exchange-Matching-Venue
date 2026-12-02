@@ -148,6 +148,8 @@ Every key: system property / environment, then the topology file, then the defau
 | `lmb.posttrade.surveillance.topic` | `lmb.surveillance` | |
 | `lmb.posttrade.surveillance.file` | `<dataDir>/surveillance.jsonl` | stem of the day files `surveillance-<yyyymmdd>.jsonl` |
 | `lmb.posttrade.surveillance.checkpointIntervalMs` | 1000 | flush / fsync / Kafka cursor interval |
+| `lmb.posttrade.surveillance.gzipDays` | 0 | gzip closed `surveillance-<yyyymmdd>.jsonl` files older than this many days on start and day roll (0 = disabled) |
+| `lmb.posttrade.surveillance.keepDays` | 0 | delete `.jsonl.gz` files older than this many days on start and day roll (0 = disabled) |
 
 ## Metrics (trade store export and retention)
 `lmb_posttrade_export_failures_total` (failed passes), `_export_conflicts_total`, `_export_files_total` (uploaded), `_export_last_date`
@@ -184,7 +186,7 @@ Ports: drop copy tests FIX 27000-27049, PostTradeTest FIX 27050-27089 and metric
   reader poll per loop it can lag behind for a while (it does not lose reports).
 - A drop copy session is authenticated at logon only: revoking its key does not end a connected session.
 - Drop copy: a clamped client silently misses the purged reports (only WARN + counter; no FIX-level notice).
-- The newest surveillance day file is scanned fully on start (one day). Day files are never pruned or archived here.
+- The newest surveillance day file is scanned fully on start (one day). Closed day files are only pruned or archived when `gzipDays` / `keepDays` are positive.
 - The file date comes only from DayRolled events: after a gap that purged the DayRolled, records stay in the previous
   day's file until the next roll.
 - `PostTradeMain` is not tested as a separate process (SIGTERM); its ready logic is tested in-process.

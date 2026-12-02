@@ -7,7 +7,7 @@
 #                                     POD_NAME (nodes: shard from LMB_SHARD_ID, member = ordinal;
 #                                     replayer/backup: shard = ordinal)
 #   lmb-service --print <service>-<id>   print the java command line instead of running it
-# Services: node backup gateway marketdata consolidator controlplane access posttrade ledger replayer feedsim archiver
+# Services: node backup gateway marketdata consolidator controlplane access posttrade ledger replayer feedsim archiver archiveverify
 #
 # Environment (bare metal: /etc/lmb/lmb.env, /etc/lmb/<service>.env, /etc/lmb/instances/<name>.env,
 # sourced in that order; containers: the pod spec). Any LMB_<KEY> is configuration key lmb.<key>.
@@ -21,14 +21,15 @@ set -euo pipefail
 
 PRINT=0
 if [ "${1:-}" = --print ]; then PRINT=1; shift; fi
-arg="${1:?usage: lmb-service [--print] <service>[-<id>]}"
+arg="${1:?usage: lmb-service [--print] <service>[-<id>] [args...]}"
+shift
 svc="${arg%%-*}"
 id=""; [ "$arg" != "$svc" ] && id="${arg#*-}"
 
 ETC="${LMB_ETC:-/etc/lmb}"
 set -a
 [ -f "$ETC/lmb.env" ] && . "$ETC/lmb.env"
-case "$svc" in archiver|posttrade) [ -f "$ETC/s3.env" ] && . "$ETC/s3.env" ;; esac
+case "$svc" in archiver|archiveverify|posttrade) [ -f "$ETC/s3.env" ] && . "$ETC/s3.env" ;; esac
 for f in "$ETC/$svc.env" ${id:+"$ETC/instances/$svc-$id.env"}; do
   # shellcheck disable=SC1090
   [ -f "$f" ] && . "$f"
@@ -50,7 +51,8 @@ case "$svc" in
   ledger)       main=io.lmb.ledger.LedgerMain ;;
   access)       main=io.lmb.access.AccessMain ;;
   replayer)     main=io.lmb.replayer.ShadowReplayerMain ;;
-  archiver)     main=io.lmb.archiver.ArchiverMain; LMB_EXTERNAL_DRIVER=0 ;;   # no Aeron at all
+  archiver)      main=io.lmb.archiver.ArchiverMain; LMB_EXTERNAL_DRIVER=0 ;;        # no Aeron at all
+  archiveverify) main=io.lmb.archiver.ArchiveVerifyMain; LMB_EXTERNAL_DRIVER=0 ;;   # offline S3 replay
   *) echo "lmb-service: unknown service '$svc'" >&2; exit 64 ;;
 esac
 
@@ -66,6 +68,9 @@ case "$svc" in
   replayer|backup)
     shard="${id:-${LMB_SHARD_ID:-$(ordinal)}}"
     ident=("-Dlmb.shard.id=$shard" "-Dlmb.instance.id=$shard"); name="$svc-$shard" ;;
+  archiveverify)
+    inst="${id:-${LMB_INSTANCE_ID:-0}}"
+    ident=("-Dlmb.instance.id=$inst"); name="$svc-$inst" ;;
   *)
     inst="${id:-${LMB_INSTANCE_ID:-$(ordinal)}}"
     ident=("-Dlmb.instance.id=${inst:?no instance id}"); name="$svc-$inst" ;;
@@ -95,7 +100,7 @@ if [ "${LMB_EXTERNAL_DRIVER:-1}" = 1 ]; then
 fi
 # shellcheck disable=SC2206
 extra=(${LMB_JAVA_OPTS:-})
-cmd=("$JAVA" "${jvm[@]}" "${extra[@]+"${extra[@]}"}" "${props[@]}" "${ident[@]}" -cp "$LMB_HOME/lib/*" "$main")
+cmd=("$JAVA" "${jvm[@]}" "${extra[@]+"${extra[@]}"}" "${props[@]}" "${ident[@]}" -cp "$LMB_HOME/lib/*" "$main" "$@")
 if [ -n "${LMB_CPUS:-}" ]; then cmd=(taskset -c "$LMB_CPUS" "${cmd[@]}"); fi
 
 if [ "$PRINT" -eq 1 ]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi

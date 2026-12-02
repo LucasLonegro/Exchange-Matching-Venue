@@ -259,6 +259,9 @@ default. `<i>` is the instance (`lmb.instance.id`, 0 = A, 1 = B).
 | `lmb.md.pollLimit` | 256 | events per shard per poll; also the "full poll" threshold for catch-up |
 | `lmb.md.suppressCatchUp` | true | keep the start-up backlog off UDP |
 | `lmb.md.checkpointIntervalMs` | 5000 | checkpoint period |
+| `lmb.md.tls.certChain` | (none) | PEM certificate chain for gRPC TLS (plaintext when unset or blank) |
+| `lmb.md.tls.privateKey` | (none) | PKCS#8 PEM private key for gRPC TLS |
+| `lmb.md.tls.clientCa` | (none) | PEM CA certificates for mutual TLS on gRPC (requires client cert when set) |
 
 Event stream client settings (`lmb.client.*`, `lmb.events.*`) belong to cluster-client; see docs/modules/cluster.md.
 

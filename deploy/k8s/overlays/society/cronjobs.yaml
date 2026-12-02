@@ -1,0 +1,279 @@
+# RWO-safe Kubernetes CronJobs replacing the hosted systemd timers for the society profile.
+# Note: surveillance pruning (lmb-prune) runs in-process inside posttrade via
+# lmb.posttrade.surveillance.{gzipDays,keepDays} so no CronJob mounts its RWO PVC.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lmb-fix-reset
+  namespace: lmb
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lmb-fix-reset
+  namespace: lmb
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["lmb-gateway-0", "lmb-posttrade-0"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lmb-fix-reset
+  namespace: lmb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lmb-fix-reset
+subjects:
+  - kind: ServiceAccount
+    name: lmb-fix-reset
+    namespace: lmb
+---
+# Nightly after the 19:00 day roll: cleanly delete lmb-gateway-0 and lmb-posttrade-0 so their
+# OnDelete StatefulSets recreate them on the same RWO PVC; deleteLogsOnStart=true resets Artio
+# FIX sequence numbers and bounds logs while preserving dropcopy.ckpt.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lmb-fix-reset
+  namespace: lmb
+spec:
+  schedule: "45 19 * * 1-5"
+  timeZone: "Europe/Paris"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: lmb
+            app.kubernetes.io/component: fix-reset
+        spec:
+          serviceAccountName: lmb-fix-reset
+          priorityClassName: lmb-standard
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+          containers:
+            - name: kubectl
+              image: registry.k8s.io/kubectl:v1.32.3
+              args:
+                - delete
+                - pod
+                - lmb-gateway-0
+                - lmb-posttrade-0
+                - --namespace=lmb
+                - --ignore-not-found=true
+                - --wait=false
+              resources:
+                requests:
+                  cpu: "25m"
+                  memory: "32Mi"
+                limits:
+                  cpu: "100m"
+                  memory: "64Mi"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+---
+# Allow lmb-calendar-check pods to reach controlplane REST (9700).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lmb-calendar-check-to-controlplane
+  namespace: lmb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: lmb
+      app.kubernetes.io/component: controlplane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lmb
+              app.kubernetes.io/component: calendar-check
+      ports:
+        - protocol: TCP
+          port: 9700
+---
+# Every day in December at 09:00 Europe/Paris: fail loudly until next year's trading calendar
+# overrides are loaded on the control plane (controlplane RestApi serves GET /api/calendar).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lmb-calendar-check
+  namespace: lmb
+spec:
+  schedule: "0 9 1-31 12 *"
+  timeZone: "Europe/Paris"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: lmb
+            app.kubernetes.io/component: calendar-check
+        spec:
+          priorityClassName: lmb-standard
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+          containers:
+            - name: calendar-check
+              image: python:3.12-alpine
+              env:
+                - name: LMB_CONTROLPLANE_URL
+                  value: "http://lmb-admin.lmb.svc.cluster.local:9700"
+                - name: LMB_CONTROLPLANE_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: lmb-calendar-token
+                      key: token
+              command:
+                - python3
+                - -c
+                - |
+                  import datetime, json, os, sys, urllib.request
+                  url = os.environ["LMB_CONTROLPLANE_URL"].rstrip("/") + "/api/calendar"
+                  req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["LMB_CONTROLPLANE_TOKEN"]})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      rows = json.loads(r.read().decode()) or []
+                  next_year = datetime.date.today().year + 1
+                  found = [x for x in rows if int(x.get("tradingDate", 0)) // 10000 == next_year]
+                  if not found:
+                      sys.exit(f"no trading calendar overrides loaded for {next_year} (run scripts/lmb-calendar holidays --year {next_year})")
+                  print(f"calendar {next_year}: {len(found)} overrides loaded")
+              resources:
+                requests:
+                  cpu: "25m"
+                  memory: "32Mi"
+                limits:
+                  cpu: "100m"
+                  memory: "64Mi"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+---
+# Morning after the 19:30-06:30 archiver window: replay every shard directly from lmb-society-worm
+# via ArchiveVerifyMain (snapshots + Raft logs + events + chain hashes; exit 2 on any divergence,
+# zero member PVC or Aeron access needed).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lmb-nightly-replayer
+  namespace: lmb
+spec:
+  schedule: "35 6 * * 2-6"
+  timeZone: "Europe/Paris"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: lmb
+            app.kubernetes.io/component: archiveverify
+        spec:
+          priorityClassName: lmb-standard
+          restartPolicy: OnFailure
+          enableServiceLinks: false
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            runAsNonRoot: true
+          containers:
+            - name: archiveverify
+              image: registry.lmb.internal/lmb:0.1.0
+              args:
+                - archiveverify
+                - --recent-days
+                - "3"
+                - --allow-empty
+              env:
+                - name: LMB_HEAP
+                  value: "512m"
+                - name: LMB_GC
+                  value: "g1"
+                - name: LMB_EXTERNAL_DRIVER
+                  value: "0"
+                - name: LMB_S3_REGION
+                  value: "fr-par"
+                - name: LMB_S3_ENDPOINT
+                  value: "https://s3.fr-par.scw.cloud"
+                - name: LMB_S3_PATHSTYLE
+                  value: "true"
+                - name: LMB_S3_ACCESSKEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: lmb-secrets
+                      key: archiver-s3-access-key
+                      optional: true
+                - name: LMB_S3_SECRETKEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: lmb-secrets
+                      key: archiver-s3-secret-key
+                      optional: true
+                - name: LMB_JAVA_OPTS
+                  value: "-XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -XX:MaxDirectMemorySize=128m -XX:CICompilerCount=2"
+                - name: LMB_GC_LOG_FILES
+                  value: "3"
+                - name: LMB_GC_LOG_SIZE
+                  value: "10m"
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "768Mi"
+                limits:
+                  cpu: "1"
+                  memory: "1Gi"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/lmb/topology.properties
+                  subPath: topology.properties
+                - name: logs
+                  mountPath: /var/log/lmb
+                - name: scratch
+                  mountPath: /var/lib/lmb
+          volumes:
+            - name: config
+              configMap:
+                name: lmb-topology
+            - name: logs
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: scratch
+              emptyDir:
+                sizeLimit: 2Gi

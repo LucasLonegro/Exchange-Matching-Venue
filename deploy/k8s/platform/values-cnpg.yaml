@@ -1,0 +1,11 @@
+# Helm values for CloudNativePG operator (society profile).
+# Memory-capped to fit within values-society.json nodeBudget.reservedGiB: 6.0.
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 300m
+    memory: 256Mi

@@ -4,12 +4,16 @@
 #   docker build -f deploy/docker/Dockerfile.aeronmd -t lmb-aeronmd:1.54.2 deploy/docker
 # Configure with AERON_* environment variables (see deploy/baremetal/aeronmd/aeronmd.env.example).
 ARG AERON_VERSION=1.54.2
+ARG CMAKE_VERSION=3.31.6
 FROM ubuntu:24.04 AS build
 ARG AERON_VERSION
+ARG CMAKE_VERSION
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+ && apt-get install -y --no-install-recommends build-essential curl git ca-certificates \
       libbsd-dev uuid-dev zlib1g-dev \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-$(uname -m).tar.gz" \
+    | tar -xz -C /usr/local --strip-components=1
 RUN git clone --depth 1 --branch "${AERON_VERSION}" https://github.com/aeron-io/aeron.git /src/aeron
 WORKDIR /src/aeron/build
 RUN cmake -DCMAKE_BUILD_TYPE=Release -DAERON_TESTS=OFF -DAERON_SYSTEM_TESTS=OFF \
@@ -24,6 +28,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 lmb && useradd --system --uid 10001 --gid lmb lmb
 COPY --from=build /src/aeron/build/binaries/aeronmd /usr/local/bin/aeronmd
+COPY --from=build /src/aeron/build/lib/*.so* /usr/local/lib/
+RUN ldconfig && ! (ldd /usr/local/bin/aeronmd | grep -q "not found")
 USER 10001:10001
 ENV AERON_DIR=/dev/shm/aeron \
     AERON_THREADING_MODE=DEDICATED \

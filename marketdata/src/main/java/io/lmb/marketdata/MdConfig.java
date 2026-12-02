@@ -47,6 +47,11 @@ public final class MdConfig
     public Path dataDir;
     public long checkpointIntervalMs = 5000;
 
+    // gRPC TLS (plaintext when tlsCertChain is null or blank)
+    public String tlsCertChain;
+    public String tlsPrivateKey;
+    public String tlsClientCa;
+
     public static MdConfig load(final Topology t, final int instance)
     {
         final MdConfig c = new MdConfig();
@@ -78,6 +83,9 @@ public final class MdConfig
         c.suppressCatchUp = t.getBool(p + "suppressCatchUp", true);
         c.dataDir = Path.of(t.get("lmb.data.dir", "./data")).resolve("marketdata").resolve(Integer.toString(instance));
         c.checkpointIntervalMs = t.getLong(p + "checkpointIntervalMs", 5000);
+        c.tlsCertChain = nonBlank(t.get("lmb.md.tls.certChain", null));
+        c.tlsPrivateKey = nonBlank(t.get("lmb.md.tls.privateKey", null));
+        c.tlsClientCa = nonBlank(t.get("lmb.md.tls.clientCa", null));
         if (c.maxDatagram < 512 || c.maxDatagram > 65000)
         {
             throw new IllegalArgumentException("lmb.md.maxDatagram must be in [512, 65000]");
@@ -104,5 +112,10 @@ public final class MdConfig
             out.add(new InetSocketAddress(s.substring(0, colon), Integer.parseInt(s.substring(colon + 1))));
         }
         return out;
+    }
+
+    private static String nonBlank(final String s)
+    {
+        return s == null || s.isBlank() ? null : s;
     }
 }
